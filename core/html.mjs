@@ -1,6 +1,7 @@
 /** Draws the boxes that core/layout.mjs has placed: shadows, backgrounds, borders, lines of text, and what covers what. */
 import {mixer, parseColor, wide} from './color.mjs';
-import {flatten, ID, mul, parseTransform, Poly, rectPath, roundPath, scaleOf} from './geom.mjs';
+import {fitGap, gaps, pieces, ruler} from './decor.mjs';
+import {fitting, flatten, ID, mul, parseTransform, Poly, rectPath, roundPath, scaleOf} from './geom.mjs';
 import {Pass} from './raster.mjs';
 import {layout as shape} from './text.mjs';
 import {len, num, outlineOf, part, split} from './values.mjs';
@@ -42,11 +43,6 @@ const inset = (b, [t, r, o, l]) => ({x: b.x + l, y: b.y + t, w: Math.max(0, b.w 
 const inner = (r, [t, e, o, l]) => [[r[0][0] - l, r[0][1] - t], [r[1][0] - e, r[1][1] - t], [r[2][0] - e, r[2][1] - o], [r[3][0] - l, r[3][1] - o]].map(([x, y]) => (x > 0 && y > 0 ? [x, y] : [0, 0]));
 const outward = (r, by) => r.map(([x, y]) => [x > 0 ? Math.max(0, x + by) : 0, y > 0 ? Math.max(0, y + by) : 0]);
 const path = (b, r) => roundPath(b.x, b.y, b.w, b.h, r), clips = (css) => (css.overflowX && css.overflowX !== 'visible') || (css.overflowY && css.overflowY !== 'visible');
-/** The gap that lets dashes end where the line ends, as Chrome chooses it. */
-const fitGap = (L, dash, gap, closed) => {
-  const n = Math.floor((closed ? L : L + gap) / (dash + gap)), less = (L - n * dash) / (closed ? n : n - 1), more = (L - (n + 1) * dash) / (closed ? n + 1 : n);
-  return !(more > 0) || Math.abs(less - gap) < Math.abs(more - gap) ? less : more;
-};
 
 export class Boxes {
   /** A box, or the lines of a run of text. */
@@ -67,10 +63,15 @@ export class Boxes {
     this.child(b, st);
     pass.clip = before;
   }
+  /** The whole pixel next to a place across (i = 0) or down (1). */
+  dot(v, i) {
+    const k = this.scale, off = this.off[i];
+    return Math.floor((v + off) * k + 0.5) / k - off;
+  }
   /** Edges on whole pixels, as Chrome draws boxes. */
   snap(b) {
-    const k = this.scale, on = (v) => Math.floor(v * k + 0.5) / k, x = on(b.X), y = on(b.Y);
-    return {x, y, w: on(b.X + b.w) - x, h: on(b.Y + b.h) - y};
+    const x = this.dot(b.X, 0), y = this.dot(b.Y, 1);
+    return {x, y, w: this.dot(b.X + b.w, 0) - x, h: this.dot(b.Y + b.h, 1) - y};
   }
   cut(b, st) {
     const box = this.snap(b), r = inner(this.corners(b.css, box), b.bd), q = inset(box, b.bd), far = 1e5, {css} = b;
@@ -78,22 +79,32 @@ export class Boxes {
     if (css.overflowY === 'visible' && css.overflowX === 'clip') Object.assign(q, {y: q.y - far, h: q.h + 2 * far});
     this.clipPath(st.pass, st.m, q, r);
   }
-  /** The matrix of a box that is moved, turned or scaled. */
-  moved(b, m) {
+  /** The matrix of a box that is moved, turned or scaled. `exact`: as it is laid out, not as it is drawn on whole pixels. */
+  moved(b, m, exact = false) {
     const {css} = b, t = [];
-    if (set(css.translate)) t.push(`translate(${split(css.translate).slice(0, 2).join(',')})`);
+    if (set(css.perspective)) this.deep.eye = true;
+    if (css.transformStyle === 'preserve-3d') this.deep.stage = true;
+    if (set(css.translate)) {
+      const a = split(css.translate);
+      t.push(`translate${a.length > 2 ? '3d' : ''}(${a.join(',')})`);
+    }
     if (set(css.rotate)) {
       const a = split(css.rotate);
-      t.push(a.length > 1 ? (a[0] === 'z' ? `rotate(${a[1]})` : `rotate${a[0].toUpperCase()}(${a[1]})`) : `rotate(${a[0]})`);
+      t.push(a.length === 4 ? `rotate3d(${a.join(',')})` : a.length === 2 ? `rotate${a[0].toUpperCase()}(${a[1]})` : `rotate(${a[0]})`);
     }
-    if (set(css.scale)) t.push(`scale(${(typeof css.scale === 'number' ? [css.scale] : split(css.scale)).slice(0, 2).map((v) => num(v)).join(',')})`);
+    if (set(css.scale)) {
+      const a = (typeof css.scale === 'number' ? [css.scale] : split(css.scale)).map((v) => num(v));
+      t.push(`scale${a.length > 2 ? '3d' : ''}(${a.join(',')})`);
+    }
     if (set(css.transform)) t.push(css.transform);
     if (!t.length) return m;
     const now = this.about(m, t.join(' '), css.transformOrigin || '50% 50%', {x: b.X, y: b.Y, w: b.w, h: b.h});
-    if ([0, 1, 2, 3].every((i) => Math.abs(now[i] - m[i]) < 1e-9)) return now;
+    if (now.back && css.backfaceVisibility === 'hidden') return [0, 0, 0, 0, 0, 0];
+    if (exact || [0, 1, 2, 3].every((i) => Math.abs(now[i] - m[i]) < 1e-9)) return now;
     // what is turned or grown, not only moved, starts on a whole pixel
-    const at = this.snap(b), on = mul(m, [1, 0, 0, 1, at.x - b.X, at.y - b.Y]);
-    return this.about(on, t.join(' '), css.transformOrigin || '50% 50%', {x: b.X, y: b.Y, w: b.w, h: b.h});
+    const {x, y} = this.snap(b), on = this.about(mul(m, [1, 0, 0, 1, x - b.X, y - b.Y]), t.join(' '), css.transformOrigin || '50% 50%', {x: b.X, y: b.Y, w: b.w, h: b.h});
+    on.off = [x + this.off[0] - b.X, y + this.off[1] - b.Y];
+    return on;
   }
   /** How far a box and all that is in it reach. */
   reach(b) {
@@ -171,14 +182,17 @@ export class Boxes {
 
   /** Radii of the four corners, across and down; too large ones shrink together, as CSS says. */
   corners(css, b) {
-    const r = ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'].map((k) => {
+    return fitting(['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'].map((k) => {
       const v = css[`border${k}Radius`];
       if (!v) return [0, 0];
       const [x, y = x] = typeof v === 'string' ? split(v) : [v];
       return [Math.max(0, num(x, b.w)), Math.max(0, num(y, b.h))];
-    });
-    const f = Math.min(1, b.w / (r[0][0] + r[1][0]), b.w / (r[3][0] + r[2][0]), b.h / (r[0][1] + r[3][1]), b.h / (r[1][1] + r[2][1]));
-    return f < 1 ? r.map(([x, y]) => [x * f, y * f]) : r;
+    }), b.w, b.h);
+  }
+  /** The box that a clip goes by, {x, y, w, h, r}: "content-box", with its rounded corners. */
+  around(b, which = 'border-box') {
+    const box = {x: b.X, y: b.Y, w: b.w, h: b.h}, r = this.corners(b.css, box), less = {'padding-box': b.bd, 'content-box': b.bd.map((v, i) => v + b.pd[i]), 'margin-box': b.mg.map((v) => -v)}[which];
+    return less ? {...inset(box, less), r: which === 'margin-box' ? r.map(([x, y], i) => (x && y ? [x + b.mg[i ? (i === 3 ? 3 : 1) : 3], y + b.mg[i < 2 ? 0 : 2]] : [0, 0])) : inner(r, less)} : {...box, r};
   }
   clipPath(pass, m, b, r) {
     if (r.every(([x]) => !x)) return this.clipRect(pass, m, b);
@@ -286,7 +300,7 @@ export class Boxes {
       this.close(sub, off);
       this.clipPath(pass, st.m, box, r);
       const band = {x: ax === 'no-repeat' ? tile.x : box.x, y: ay === 'no-repeat' ? tile.y : box.y, w: ax === 'no-repeat' ? w : box.w, h: ay === 'no-repeat' ? h : box.h};
-      const paint = this.image(pass, off, W, H, mul(fit, this.inverse(mul([1, 0, 0, 1, -pass.ox, -pass.oy], st.m))), st.alpha ?? 1, true);
+      const paint = this.image(pass, off, W, H, mul(fit, this.inverse(mul([1, 0, 0, 1, -pass.ox, -pass.oy], st.m))), st.alpha ?? 1, 1);
       pass.fill(pass.cover(flatten(rectPath(band.x, band.y, band.w, band.h), st.m, this.a.clear(), TOL)), paint, false);
     }
     pass.clip = before;
@@ -409,31 +423,36 @@ export class Boxes {
     return null;
   }
 
+  /** How far each element of a line of text reaches in it. */
+  spans(r) {
+    const seen = new Map();
+    for (const i of r.row) if (!i.mark) for (const e of i.within) {
+      if (!seen.has(e)) seen.set(e, {x0: Infinity, x1: -Infinity, first: false, last: false});
+      const q = seen.get(e), step = (k) => (i.steps || []).find(([o, side]) => o === e && side === k)?.[2];
+      const from = step('before'), to = step('after');
+      q.x0 = Math.min(q.x0, from === undefined ? i.x + (i.within.indexOf(e) === 0 ? 0 : i.before && !from ? i.before : 0) : i.x + (i.before || 0) - from);
+      q.x1 = Math.max(q.x1, to === undefined ? i.x + i.width - (i.after || 0) : i.x + i.width - (i.after || 0) + to);
+      if (i.heads?.has(e)) q.first = true;
+      if (i.tails?.has(e)) q.last = true;
+      q.dx = i.dx || 0;
+      q.dy = i.dy || 0;
+      q.raise = i.raise || 0;
+      q.alpha = i.alpha;
+    }
+    return seen;
+  }
   /** The lines of a run of text. */
   rows(b, st) {
     const lay = this.layout;
     for (const r of b.rows || []) {
-      const base = b.Y + r.base;
+      // boxes go by where the line is, letters by the whole pixel next to it
+      const line = b.Y + r.base, base = this.dot(line, 1);
       if (!st.collect) {
         // boxes of the elements in the line lie behind its letters, the outer ones first
-        const seen = new Map();
-        for (const i of r.row) if (!i.mark) for (const e of i.within) {
-          if (!seen.has(e)) seen.set(e, {x0: Infinity, x1: -Infinity, first: false, last: false});
-          const q = seen.get(e), step = (k) => (i.steps || []).find(([o, side]) => o === e && side === k)?.[2];
-          const from = step('before'), to = step('after');
-          q.x0 = Math.min(q.x0, from === undefined ? i.x + (i.within.indexOf(e) === 0 ? 0 : i.before && !from ? i.before : 0) : i.x + (i.before || 0) - from);
-          q.x1 = Math.max(q.x1, to === undefined ? i.x + i.width - (i.after || 0) : i.x + i.width - (i.after || 0) + to);
-          if (i.heads?.has(e)) q.first = true;
-          if (i.tails?.has(e)) q.last = true;
-          q.dx = i.dx || 0;
-          q.dy = i.dy || 0;
-          q.raise = i.raise || 0;
-          q.alpha = i.alpha;
-        }
-        for (const [e, q] of seen) {
+        for (const [e, q] of this.spans(r)) {
           const {css} = e;
           if (e.s.visibility === 'hidden' || !(css.backgroundColor || set(css.backgroundImage) || set(css.boxShadow) || ['Top', 'Right', 'Bottom', 'Left'].some((k) => set(css[`border${k}Style`])) || outlineOf(css).s !== 'none')) continue;
-          const g = lay.room(e.s, shape(' ', lay.font(e.s))), y = base - g.asc - e.pad[0] - q.raise + q.dy, size = lay.size(e.s);
+          const g = lay.room(e.s, shape(' ', lay.font(e.s))), y = line - g.asc - e.pad[0] - q.raise + q.dy, size = lay.size(e.s);
           const box = {n: e.n, css, s: e.s, X: q.x0 + q.dx, Y: y, w: q.x1 - q.x0, h: g.asc + g.desc + e.pad[0] + e.pad[1], kids: [], pd: [0, 0, 0, 0], bd: ['Top', 'Right', 'Bottom', 'Left'].map((k) => (set(css[`border${k}Style`]) ? len(css[`border${k}Width`], 0, size) || 0 : 0))};
           // broken into lines, it is open where the line breaks
           const [l, t] = e.s.direction === 'rtl' ? [q.last, q.first] : [q.first, q.last], open = {};
@@ -450,42 +469,58 @@ export class Boxes {
           } else this.skin(box, {...st, s: e.s, alpha: (st.alpha ?? 1) * (q.alpha ?? 1)}, at, round);
         }
       }
-      let run = null;
-      const under = () => {
-        if (run) this.decorate(run, st);
-        run = null;
-      };
-      for (const i of r.row) {
+      // letters of one look that stand together, with the lines under and over them first and those through them last
+      for (let k = 0, z; k < r.row.length; k = z) {
+        const i = r.row[k];
+        z = k + 1;
         if (i.mark || i.br) continue;
         if (i.atom) {
-          under();
           if (!i.atom.apartly && !(st.collect && i.atom.kind === 'picture')) st.collect ? this.letters(i.atom, st) : this.child(i.atom, st);
           continue;
         }
-        const x = i.x + (i.before || 0) + (i.dx || 0), y = base - (i.raise || 0) + (i.dy || 0), q = i.alpha === undefined ? st : {...st, alpha: (st.alpha ?? 1) * i.alpha}, hidden = i.s.visibility === 'hidden';
-        if (set(i.s.textDecoration) && !hidden && !st.collect) {
-          if (!run || run.s !== i.s) under(), (run = {s: i.s, x0: x, x1: x, y, asc: i.asc, alpha: q.alpha});
-          run.x1 = x + i.L.width;
-        } else under();
-        if (!i.space && !hidden) this.word(i, q, x, y);
+        if (i.s.visibility === 'hidden') continue;
+        const lined = i.s.decor && !st.collect, words = [], q = i.alpha === undefined ? st : {...st, alpha: (st.alpha ?? 1) * i.alpha};
+        while (lined && z < r.row.length && r.row[z].w !== undefined && r.row[z].s === i.s && r.row[z].no === i.no) z++;
+        for (const j of r.row.slice(k, z)) words.push([j, j.x + (j.before || 0) + (j.dx || 0), (j.seat ? this.dot(line - j.seat, 1) + j.seat : base) - (j.raise || 0) + (j.dy || 0)]);
+        const run = lined && {s: i.s, x0: Math.min(...words.map((v) => v[1])), x1: Math.max(...words.map(([j, x]) => x + j.L.width)), y: words[0][2], under: (d) => line - (d.e?.raise || 0) + (i.dy || 0), start: (d) => Math.min(...r.row.filter((j) => !j.mark && !j.br && (!d.e || j.within.includes(d.e))).map((j) => j.x + (j.before || 0))) + (i.dx || 0), letters: lay.font(i.s), words: words.filter(([j]) => !j.space).map(([j, x, y]) => [j.L, x, y]), k: this.scale, off: this.off};
+        // each piece of text has a line of its own
+        const parts = !run ? [] : !i.parts ? [run] : [0, ...i.parts].map((v, j, a) => (i.s.direction === 'rtl' ? {...run, x0: run.x1 - (a[j + 1] ?? run.x1 - run.x0), x1: run.x1 - v} : {...run, x0: run.x0 + v, x1: run.x0 + (a[j + 1] ?? run.x1 - run.x0)}));
+        for (const p of parts) this.decorate(p, q);
+        for (const [j, x, y] of words) if (!j.space) this.word(j, q, x, y);
+        for (const p of parts) this.decorate(p, q, true);
       }
-      under();
     }
   }
-  /** The line under, over or through letters, as thick and as far away as Chrome puts it. */
-  decorate({s, x0, x1, y, asc, alpha}, st) {
-    const v = split(s.textDecoration), size = this.layout.size(s), kinds = v.filter((q) => /^(underline|overline|line-through)$/.test(q)), style = s.textDecorationStyle || v.find((q) => /^(solid|double|dotted|dashed|wavy)$/.test(q)) || 'solid';
-    const color = s.textDecorationColor || v.find((q) => !/^(underline|overline|line-through|solid|double|dotted|dashed|wavy|from-font|auto)$/.test(q) && !/^[\d.]/.test(q)) || s.WebkitTextFillColor || s.color || '#000';
-    const raw = len(s.textDecorationThickness ?? v.find((q) => /^[\d.]/.test(q)), size, size) ?? size / 10, w = Math.max(1, Math.round(raw)), off = len(s.textUnderlineOffset, size, size);
-    for (const k of kinds) {
-      const top = k === 'underline' ? Math.round(y) + Math.floor(off ?? Math.max(1, Math.ceil(raw / 2))) : k === 'overline' ? Math.round(y) - asc - w : Math.floor(Math.round(y) - asc / 3 - w / 2);
-      const q = {...st, alpha: alpha ?? 1};
-      if (/dotted|dashed/.test(style)) this.stroke([0, x0 + (style === 'dotted' ? w / 2 : 0), top + w / 2, 1, x1, top + w / 2], {...q, s: {color: s.color, stroke: color, strokeWidth: w, strokeLinecap: style === 'dotted' ? 'round' : 'butt', strokeDasharray: style === 'dotted' ? [0, 2 * w] : [2 * w, w]}});
-      else if (style === 'wavy') {
-        const e = Math.max(2, w * 1.5), ops = [0, x0, top + e];
-        for (let x = x0; x < x1; x += 4 * e) ops.push(2, x + e, top - e / 2, x + e, top - e / 2, x + 2 * e, top + e, 2, x + 3 * e, top + 2.5 * e, x + 3 * e, top + 2.5 * e, x + 4 * e, top + e);
-        this.stroke(ops, {...q, s: {color: s.color, stroke: color, strokeWidth: w}});
-      } else for (const t of style === 'double' ? [top, top + 2 * w] : [top]) this.shape(rectPath(x0, t, x1 - x0, w), {...q, s: {color: s.color, fill: color}});
+  /** The lines of `text-decoration` at letters that reach from x0 to x1 and stand on y: under and over them, or (`after`) through
+   *  them. `under(d)`: the baseline that a line under them goes by, which is that of the element that asks for it; in a drawing
+   *  there is none, and lines are painted as the letters are. `start(d)`: where the whole line begins. `letters`: how they are shaped, `words`: [letters, x, y] of what a
+   *  line stays away from, `k`: dots per pixel, `off`: how far whole dots are from those of the page. */
+  decorate({s, x0, x1, y: foot, under, start, letters, words, k, off: [dx, dy] = [0, 0]}, st, after = false) {
+    const m = mul(st.m, [1, 0, 0, 1, -dx, -dy]), on = m[1] || m[2] ? (x) => x : (x) => (Math.round(m[0] * x + m[4]) - m[4]) / m[0], alpha = st.alpha ?? 1, own = !under;
+    [x0, x1, foot] = [x0 + dx, x1 + dx, foot + dy];
+    for (const d of s.decor) for (const which of after ? ['through'] : ['under', 'over']) {
+      if (!d[which]) continue;
+      const r = ruler(d, which, own ? letters : this.layout.font(d.s), letters, k, x0, x1, own || which !== 'under' ? foot : under(d) + dy, start ? start(d) + dx : x0), more = 1 / k;
+      const holes = after || s.textDecorationSkipInk === 'none' ? [] : words.flatMap(([L, x, y]) => gaps(L, r.from + 0.5 / k - y - dy, r.to - 0.5 / k - y - dy).map(([a, b]) => [on(x + dx + a - r.off), on(x + dx + b + r.off)]));
+      const parts = pieces(x0, x1, holes), paint = r.solid ? r.solid.flatMap(([y, h]) => parts.flatMap(([a, b]) => rectPath(a, y, b - a, h))) : null;
+      const draw = (q) => {
+        if (paint) return this.shape(paint, q);
+        const before = q.pass.clip;
+        if (r.cut || holes.length) q.pass.clip = q.pass.addClip(q.pass.cover(flatten(parts.flatMap(([a, b]) => (r.cut ? rectPath(a, r.from, b - a, r.to - r.from) : rectPath(a - (a === x0 ? 9 : 0), r.from - more, b - a + (a === x0 ? 9 : 0) + (b === x1 ? 9 : 0), r.to - r.from + 2 * more))), q.m, this.a.clear(), TOL)));
+        this.stroke(r.line, {...q, s: {...q.s, stroke: q.s.fill, strokeLinejoin: 'miter', strokeDasharray: 'none', ...r.s}});
+        q.pass.clip = before;
+        return undefined;
+      };
+      if (set(s.textShadow)) this.shadows(s, m, scaleOf(m), (to, fill, blur) => this.soft(draw, {...st, alpha, m: to, s: {color: s.color, fill}}, [x0, r.from - more, x1, r.to + more], blur));
+      draw(own && paint ? {...st, s: d.s} : {...st, m, alpha, s: {color: s.color, fill: own ? d.s.fill ?? '#000' : d.color}});
+    }
+  }
+  /** Calls f(where, colour, blur) for each shadow of letters, the last one first. `k`: dots per pixel. */
+  shadows(s, m, k, f) {
+    const color = s.WebkitTextFillColor || s.color || '#000';
+    for (const d of split(s.textShadow, ',').reverse()) {
+      const a = split(d), ci = a.findIndex((v) => !/^[-+.\d]/.test(v)), l = a.filter((_, j) => j !== ci).map((v) => len(v, 0, this.layout.size(s)) || 0);
+      f(mul([1, 0, 0, 1, (l[0] || 0) * k, (l[1] || 0) * k], m), ci < 0 || /^currentcolor$/i.test(a[ci]) ? color : a[ci], ((l[2] || 0) / 2) * k);
     }
   }
 
@@ -501,11 +536,7 @@ export class Boxes {
     const s = {color: i.s.color, fill: color, stroke: thick ? c.join(' ') || 'currentColor' : 'none', strokeWidth: thick, strokeLinejoin: 'miter', paintOrder: i.s.paintOrder};
     const k = scaleOf(m), q = {...st, m, s, alpha: st.alpha ?? 1, ink: inked(size * k)}, letters = {...s, stroke: 'none'}, first = String(s.paintOrder || '').trim().startsWith('stroke');
     if (first) this.stroke(ops, q);
-    if (set(i.s.textShadow))
-      for (const d of split(i.s.textShadow, ',').reverse()) {
-        const a = split(d), ci = a.findIndex((v) => !/^[-+.\d]/.test(v)), l = a.filter((_, j) => j !== ci).map((v) => len(v, 0, size) || 0), fill = ci < 0 || /^currentcolor$/i.test(a[ci]) ? color : a[ci];
-        this.soft(ops, {...q, m: mul([1, 0, 0, 1, (l[0] || 0) * k, (l[1] || 0) * k], m), s: {...letters, fill}}, box, ((l[2] || 0) / 2) * k);
-      }
+    if (set(i.s.textShadow)) this.shadows(i.s, m, k, (to, fill, blur) => this.soft(ops, {...q, m: to, s: {...letters, fill}}, box, blur));
     this.shape(ops, {...q, s: letters});
     if (!first) this.stroke(ops, q);
     return undefined;

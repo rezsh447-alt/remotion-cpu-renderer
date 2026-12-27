@@ -179,6 +179,11 @@ export const rectPath = (x, y, w, h, rx = 0, ry = rx) => {
   return [M, x + rx, y, L, X - rx, y, C, X - a, y, X, y + b, X, y + ry, L, X, Y - ry, C, X, Y - b, X - a, Y, X - rx, Y,
     L, x + rx, Y, C, x + a, Y, x, Y - b, x, Y - ry, L, x, y + ry, C, x, y + b, x + a, y, x + rx, y, Z];
 };
+/** Radii [x, y] of four corners that are too large for a box shrink together, as CSS says. */
+export const fitting = (r, w, h) => {
+  const f = Math.min(1, w / (r[0][0] + r[1][0]), w / (r[3][0] + r[2][0]), h / (r[0][1] + r[3][1]), h / (r[1][1] + r[2][1]));
+  return f < 1 ? r.map(([x, y]) => [x * f, y * f]) : r;
+};
 /** A box with a radius [x, y] for each corner, from the upper left one round. */
 export function roundPath(x, y, w, h, r) {
   const [[a, b]] = r;
@@ -499,21 +504,42 @@ export const inv = (m) => {
 export const ID = [1, 0, 0, 1, 0, 0];
 export const scaleOf = (m) => Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2]));
 
-const transforms = new Cache(10000);
-/** Transforms that a flat picture has no use for (3D): their names are collected here, to be reported. */
-export const strange = new Set();
-/** SVG and CSS transform lists. Lengths may end in px, angles in deg, rad or turn. */
+const transforms = new Cache(10000), SPACE = /\b(matrix3d|translate3d|translateZ|scale3d|scaleZ|rotateX|rotateY|rotate3d|perspective)\s*\(/;
+/** Matrices of space, 4x4, column by column. */
+const lift = ([a, b, c, d, e, f]) => [a, b, 0, 0, c, d, 0, 0, 0, 0, 1, 0, e, f, 0, 1];
+const mul4 = (p, q) => Array.from({length: 16}, (_, i) => p[i % 4] * q[i - (i % 4)] + p[(i % 4) + 4] * q[i - (i % 4) + 1] + p[(i % 4) + 8] * q[i - (i % 4) + 2] + p[(i % 4) + 12] * q[i - (i % 4) + 3]);
+/** One function that leaves the plane, or null for the others. Angles are in degrees. */
+function space(name, v) {
+  if (name === 'matrix3d') return v;
+  if (name === 'translate3d' || name === 'translateZ') return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, ...(name === 'translateZ' ? [0, 0, v[0]] : [v[0], v[1] || 0, v[2] || 0]), 1];
+  if (name === 'scale3d' || name === 'scaleZ') return name === 'scaleZ' ? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, v[0], 0, 0, 0, 0, 1] : [v[0], 0, 0, 0, 0, v[1], 0, 0, 0, 0, v[2], 0, 0, 0, 0, 1];
+  if (name === 'perspective') return v[0] >= 0 ? [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1 / Math.max(1, v[0]), 0, 0, 0, 1] : null;
+  if (!/^rotate(X|Y|3d)$/.test(name)) return null;
+  let [x, y, z, a] = name === 'rotateX' ? [1, 0, 0, v[0]] : name === 'rotateY' ? [0, 1, 0, v[0]] : v;
+  const l = Math.hypot(x, y, z);
+  if (!l) return null;
+  [x, y, z] = [x / l, y / l, z / l];
+  const s = Math.sin((a * Math.PI) / 180), c = Math.cos((a * Math.PI) / 180), k = 1 - c;
+  return [c + x * x * k, y * x * k + z * s, z * x * k - y * s, 0, x * y * k - z * s, c + y * y * k, z * y * k + x * s, 0, x * z * k + y * s, y * z * k - x * s, c + z * z * k, 0, 0, 0, 0, 1];
+}
+/** SVG and CSS transform lists. Lengths may end in px, angles in deg, rad or turn. What leaves the plane is seen from straight above;
+ *  the result then has `deep`: whether it is seen in perspective (`far`), stands out of the plane (`out`) or shows its back (`back`). */
 export function parseTransform(t) {
   if (!t || t === 'none') return ID;
   let m = transforms.get(t);
   if (m) return m;
   m = ID;
+  const r = (d) => (d * Math.PI) / 180;
+  let M = SPACE.test(t) ? lift(ID) : null;
   for (const [, name, body] of t.matchAll(/([a-zA-Z0-9]+)\s*\(([^)]*)\)/g)) {
-    const v = body.trim().split(/[\s,]+/).map((s) => (/turn$/.test(s) ? parseFloat(s) * 360 : /rad$/.test(s) ? (parseFloat(s) * 180) / Math.PI : parseFloat(s)));
-    const r = (d) => (d * Math.PI) / 180;
+    const v = body.trim().split(/[\s,]+/).map((s) => (/turn$/.test(s) ? parseFloat(s) * 360 : /g?rad$/.test(s) ? parseFloat(s) * (/grad$/.test(s) ? 0.9 : 180 / Math.PI) : parseFloat(s))), own = M && space(name, v);
+    if (own) {
+      M = mul4(M, own);
+      continue;
+    }
     let q = ID;
     if (name === 'matrix') q = v;
-    else if (name === 'translate' || name === 'translate3d') q = [1, 0, 0, 1, v[0], v[1] || 0];
+    else if (name === 'translate') q = [1, 0, 0, 1, v[0], v[1] || 0];
     else if (name === 'translateX') q = [1, 0, 0, 1, v[0], 0];
     else if (name === 'translateY') q = [1, 0, 0, 1, 0, v[0]];
     else if (name === 'scale') q = [v[0], 0, 0, v[1] ?? v[0], 0, 0];
@@ -524,8 +550,16 @@ export function parseTransform(t) {
     else if (name === 'rotate' || name === 'rotateZ') {
       const c = Math.cos(r(v[0])), s = Math.sin(r(v[0])), x = v[1] || 0, y = v[2] || 0;
       q = [c, s, -s, c, x - c * x + s * y, y - s * x - c * y];
-    } else if (name !== 'translateZ' || v[0]) strange.add(name);
-    m = mul(m, q);
+    }
+    if (M) M = mul4(M, lift(q));
+    else m = mul(m, q);
+  }
+  if (M) {
+    const w = M[15], some = (...i) => i.some((k) => Math.abs(M[k]) > 1e-9);
+    // behind the eye there is nothing to see
+    m = w > 0 ? [M[0] / w, M[1] / w, M[4] / w, M[5] / w, M[12] / w, M[13] / w] : [0, 0, 0, 0, 0, 0];
+    const front = (M[5] * M[10] - M[6] * M[9]) * M[0] - (M[1] * M[10] - M[2] * M[9]) * M[4] + (M[1] * M[6] - M[2] * M[5]) * M[8], back = (M[0] * M[5] - M[1] * M[4]) * front < 0;
+    if (some(2, 3, 6, 7, 14) || back) m.deep = {far: some(3, 7), out: some(2, 6, 14), back};
   }
   transforms.set(t, m);
   return m;

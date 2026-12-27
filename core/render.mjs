@@ -1,9 +1,10 @@
 /** Evaluates frames on all cores, draws them in order and encodes them. The workers stay up between jobs. */
-import {spawn, spawnSync} from 'node:child_process';
+import {spawn} from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {native} from '../native/build.mjs';
+import {pictures} from './output.mjs';
 import {Threads} from './threads.mjs';
 
 /** Trouble that a second try may get over: a lost drawing process, a stuck encoder. */
@@ -63,7 +64,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms)), gb = (mb) => `${(mb
 export async function discard(file) {
   for (let i = 0; i < 150; i++) {
     try {
-      for (const end of ['.part', '.log']) fs.rmSync(file + end, {force: true});
+      for (const end of ['.part', '.log']) fs.rmSync(file + end, {force: true, recursive: true});
       return;
     } catch {
       await sleep(100);
@@ -92,6 +93,7 @@ export class Studio {
         return await work();
       } finally {
         this.threads.drop();
+        this.stopped = null;
       }
     });
     this.lock = run.catch(() => {});
@@ -145,16 +147,28 @@ export class Studio {
   async begin(scale = 1) {
     const s = (this.state = await this.look());
     await this.fit();
-    this.threads.resize(Math.max(2, Math.min(this.most, Math.floor((s.commit - 5500) / (400 + 150 * scale * scale)))));
+    this.threads.resize(Math.min(this.most, Math.max(2, Math.floor((s.commit - 5500) / (400 + 150 * scale * scale)))));
   }
 
-  /** The frames of a list in order. They are evaluated ahead of their use, as many as fit the memory. */
-  async *evaluate(program, list, {scale = 1, background = '#000'}) {
-    const made = [], room = 2 ** 20 * Math.min(1536, Math.max(256, ((this.state || {}).commit || 6000) / 6));
+  /** What all frames of a job have in common, for the threads. */
+  start(program, {scale = 1, background = '#000'} = {}) {
+    const {file, url, hash, frames, env, timeout, ...film} = program;
+    try {
+      structuredClone(film);
+    } catch {
+      delete film.props; // functions cannot be sent: every thread makes its own
+      delete film.defaultProps;
+    }
+    return {url, film, scale, background, env, timeout};
+  }
+  /** The frames of a list in order. They are evaluated ahead of their use, as many as fit the memory. `pictures`: frame -> file, for frames
+   *  that something else has drawn. */
+  async *evaluate(program, list, {pictures, ...o}) {
+    const begin = this.start(program, o), made = [], room = 2 ** 20 * Math.min(1536, Math.max(256, ((this.state || {}).commit || 6000) / 6));
     let next = 0, size = 0;
     for (let i = 0; i < list.length; i++) {
       while (next < list.length && made.length < this.threads.count + 4 && (!made.length || (made.length + 3) * size < room)) {
-        const job = this.threads.frame({url: program.url, frame: list[next++], scale, background});
+        const frame = list[next++], job = this.threads.frame(begin, {frame, picture: pictures?.get(frame)});
         job.catch(() => {});
         made.push(job);
       }
@@ -164,17 +178,18 @@ export class Studio {
     }
   }
 
-  /** Stills: returns [{frame, width, height, rgb, warnings}]; with `each(still)` they are handed over one by one. */
-  stills(program, frames, {scale = 1, background, dither = 1, each} = {}) {
+  /** Single pictures: returns [{frame, width, height, data, depth, warnings, sounds}]; with `each(still)` they are handed over one by one.
+   *  `sink` is the form of `data`: rgb24, rgba, bgra, png (its rows before they are packed) or jpeg. `background` null: none. */
+  stills(program, frames, {scale = 1, background, dither = 1, sink = 'rgb24', quality, each} = {}) {
     return this.exclusive(async () => {
       await this.begin(scale);
       const out = [];
       let i = 0;
       for await (const m of this.evaluate(program, frames, {scale, background})) {
         await this.fit();
-        const r = await this.answer(this.drawer.send({cmd: 'frame', sink: 'rgb', dither, ...m.head}, m.blob), `frame ${frames[i]}`);
+        const r = await this.answer(this.drawer.send({cmd: 'frame', sink, dither, quality, ...m.head}, m.blob), `frame ${frames[i]}`);
         this.threads.done(m.blob);
-        const still = {frame: frames[i++], width: m.head.w, height: m.head.h, rgb: r.data, warnings: m.warnings, ms: m.ms};
+        const still = {frame: frames[i++], width: m.head.w, height: m.head.h, data: r.data, depth: r.head.depth, warnings: m.warnings, needs: m.needs, sounds: m.sounds, ms: m.ms};
         if (each) await each(still);
         else out.push(still);
       }
@@ -182,34 +197,70 @@ export class Studio {
     });
   }
 
-  /** Renders frames [from, to) to a silent MP4. `blur` > 1 averages that many sub-frames over half a frame. With `cut` the
-   *  film is made in pieces of so many frames: `file` is then a function of a piece's first and last frame, and pieces
-   *  that are there already are kept. Beside each piece lies a list of what is heard in its frames, `<piece>.json`; a piece
-   *  without it is made again. `sounds` of the result is that list for all frames. */
-  video(program, file, {from = 0, to = program.frames, fps = program.fps, scale = 1, blur = 1, quality = 17, background, progress, cut} = {}) {
+  /** What there is to hear, to ask for and to miss in each of these frames, without drawing them: [{sounds, needs, warnings, error}].
+   *  `blind`: only the first two. */
+  scout(program, frames, {blind = false, scale, progress} = {}) {
     return this.exclusive(async () => {
-      const start = performance.now(), total = to - from, warnings = new Map(), sounds = new Array(total).fill(null), size = {}, ms = [0, 0], name = (a, b) => path.resolve(typeof file === 'function' ? file(a, b - 1) : file);
+      const begin = this.start(program, {scale}), out = [], open = [];
+      let next = 0;
+      this.threads.resize(this.most);
+      if (progress) progress(0, frames.length);
+      while (out.length < frames.length) {
+        if (this.stopped) throw this.stopped;
+        while (next < frames.length && open.length < 4 * this.threads.count) {
+          const job = this.threads.frame(begin, {frame: frames[next++], blind, dry: true});
+          open.push(job.catch((error) => {
+            if (!error.film) throw error;
+            return {sounds: [], needs: [], warnings: [], error};
+          }));
+          open[open.length - 1].catch(() => {});
+        }
+        out.push(await open.shift());
+        if (progress) progress(out.length, frames.length);
+      }
+      return out;
+    });
+  }
+
+  /** Renders frames [from, to), or those of the list `frames`, to a silent video of the kind `format` (see output.mjs). `blur` > 1 averages
+   *  that many sub-frames over half a frame. With `cut` the film is made in pieces of so many frames: `file` is then a function of
+   *  a piece's first and last place in the list, and pieces that are there already are kept. Beside each piece lies `<piece>.json` with
+   *  what is heard in its frames and which of them are `odd`: something is missing in their picture; a piece without it is made again.
+   *  The result has both for all frames. `strict`: ends with an error at a frame that only a browser can draw. */
+  video(program, file, {from = 0, to = program.frames, frames = Array.from({length: to - from}, (_, i) => from + i), fps = program.fps, scale = 1, blur = 1, format = pictures('h264', {}), dither = 1, background, pictures: given, strict, progress, cut} = {}) {
+    return this.exclusive(async () => {
+      const start = performance.now(), total = frames.length, warnings = new Map(), sounds = new Array(total).fill(null), odd = new Set(), size = {}, ms = [0, 0], slow = [], name = (a, b) => path.resolve(typeof file === 'function' ? file(a, b - 1) : file);
       const pieces = [];
-      for (let a = from; a < to; a += cut || total) pieces.push({a, b: Math.min(to, a + (cut || total)), file: name(a, Math.min(to, a + (cut || total)))});
+      for (let a = 0; a < total; a += cut || total) pieces.push({a, b: Math.min(total, a + (cut || total)), file: name(a, Math.min(total, a + (cut || total)))});
       fs.mkdirSync(path.dirname(pieces[0].file), {recursive: true});
       let first = 0, bytes = 0, drawn = 0, drawing = 0;
       const run = async () => {
         const open = pieces.filter((p) => !(cut && fs.existsSync(p.file) && fs.existsSync(`${p.file}.json`))), list = [], pending = [];
         for (const p of open) await discard(p.file);
-        for (const p of open) for (let f = p.a; f < p.b; f++) for (let s = 0; s < blur; s++) list.push({f, s, p});
-        let i = 0, done = total - open.reduce((n, p) => n + p.b - p.a, 0);
+        // several pieces at once, a frame of each in turn, where one encoder alone would leave the processor waiting
+        for (const lanes = open.slice(0, format.lanes).map((p, to) => ({p, to, i: p.a})), rest = open.slice(format.lanes); lanes.length; ) for (const l of [...lanes]) {
+          for (let s = 0; s < blur; s++) list.push({i: l.i, f: frames[l.i], s, p: l.p, to: l.to});
+          if (++l.i < l.p.b) continue;
+          if (rest.length) l.p = rest.shift(), l.i = l.p.a;
+          else lanes.splice(lanes.indexOf(l), 1);
+        }
+        let next = 0, done = total - open.reduce((n, p) => n + p.b - p.a, 0);
         if (progress) progress(done, total);
         const {drawer} = this; // the same process to the end: a new one would know nothing of the open file
         const take = async () => this.answer(...pending.shift());
         try {
           await this.begin(scale);
-          for await (const m of this.evaluate(program, list.map(({f, s}) => (blur > 1 ? Math.max(0, f + (s / blur - 0.5 + 0.5 / blur) * 0.5) : f)), {scale, background})) {
-            const {f, s, p} = list[i++], w = m.head;
+          for await (const m of this.evaluate(program, list.map(({f, s}) => (blur > 1 ? Math.max(0, f + (s / blur - 0.5 + 0.5 / blur) * 0.5) : f)), {scale, background, pictures: given})) {
+            const {i, f, s, p, to} = list[next++], w = m.head;
             await this.fit();
-            for (const t of m.warnings) if (!warnings.has(t)) warnings.set(t, f);
-            if (!s) sounds[f - from] = m.sounds;
+            if (strict && m.needs.length) throw Object.assign(new Error(`Frame ${f}: ${m.needs[0]}`), {film: true});
+            for (const t of [...m.needs.map((q) => `${q} does not run`), ...m.warnings]) if (!warnings.has(t)) warnings.set(t, f);
+            if (m.warnings.length) odd.add(i);
+            if (!s) sounds[i] = m.sounds;
             ms[0] += m.ms[0];
             ms[1] += m.ms[1];
+            slow.push({frame: f, time: Math.round(m.ms[0] + m.ms[1])});
+            if (slow.length > 200) slow.sort((q, r) => r.time - q.time).length = 10;
             bytes += m.blob.length;
             drawn++;
             first ||= performance.now();
@@ -219,12 +270,15 @@ export class Studio {
               pending.push([r, `frame ${f}`]);
               return r;
             };
-            if (f === p.a && !s) send({cmd: 'open', file: p.file, fps, quality, ...Object.assign(size, {w: w.w, h: w.h})});
-            send({cmd: 'frame', sink: 'video', sub: s, subs: blur, ...w}, m.blob).then(() => this.threads.done(m.blob), () => {});
+            if (i === p.a && !s) {
+              Object.assign(size, {w: w.w, h: w.h});
+              send({cmd: 'open', to, file: p.file, ...size, pix: format.pix, matrix: format.matrix, args: format.args(size, fps, `${p.file}.part`)});
+            }
+            send({cmd: 'frame', sink: 'video', to, dither, sub: s, subs: blur, ...w}, m.blob).then(() => this.threads.done(m.blob), () => {});
             if (drawer.drain) await Promise.race([drawer.drain, drawer.gone]);
-            if (f === p.b - 1 && s === blur - 1) {
-              if (cut) fs.writeFileSync(`${p.file}.json`, JSON.stringify(sounds.slice(p.a - from, p.b - from)));
-              send({cmd: 'close'});
+            if (i === p.b - 1 && s === blur - 1) {
+              if (cut) fs.writeFileSync(`${p.file}.json`, JSON.stringify({sounds: sounds.slice(p.a, p.b), odd: [...odd].filter((q) => q >= p.a && q < p.b), said: [...warnings].filter(([, f]) => frames.indexOf(f, p.a) >= 0 && frames.indexOf(f, p.a) < p.b)}));
+              send({cmd: 'close', to});
             }
             while (pending.length > 3) await take();
             if (s === blur - 1 && progress) progress(++done, total);
@@ -232,7 +286,7 @@ export class Studio {
           while (pending.length) await take();
           drawing += (await this.answer(drawer.send({cmd: 'settle'}), 'end of the file')).head.draw_seconds;
         } catch (e) {
-          if (!drawer.dead) await this.answer(drawer.send({cmd: 'close', lost: true}), 'end').then(() => this.answer(drawer.send({cmd: 'settle'}), 'end')).catch(() => {});
+          if (!drawer.dead) await Promise.all(Array.from({length: format.lanes}, (_, to) => this.answer(drawer.send({cmd: 'close', to, lost: true}), 'end'))).then(() => this.answer(drawer.send({cmd: 'settle'}), 'end')).catch(() => {});
           throw e;
         } finally {
           this.threads.drop();
@@ -247,10 +301,15 @@ export class Studio {
           this.say(`${e.message}. Trying again`);
         }
       }
-      if (cut) for (const p of pieces) JSON.parse(fs.readFileSync(`${p.file}.json`, 'utf8')).forEach((q, i) => (sounds[p.a - from + i] = q));
+      if (cut) for (const p of pieces) {
+        const kept = JSON.parse(fs.readFileSync(`${p.file}.json`, 'utf8'));
+        kept.sounds.forEach((q, i) => (sounds[p.a + i] = q));
+        kept.odd.forEach((q) => odd.add(q));
+        kept.said.forEach(([t, f]) => warnings.has(t) || warnings.set(t, f));
+      }
       const seconds = (performance.now() - start) / 1000, n = Math.max(1, drawn);
       return {files: pieces.map((p) => p.file), frames: total, drawn: drawn / blur, seconds: +seconds.toFixed(3), fps: +(drawn / blur / seconds).toFixed(1), start_seconds: +((first - start) / 1000).toFixed(3), ...size,
-        warnings: [...warnings].map(([t, f]) => `${t} (frame ${f})`), sounds,
+        warnings: [...warnings].map(([t, f]) => `${t} (frame ${f})`), sounds, odd: [...odd].sort((a, b) => a - b).map((i) => frames[i]), slowest: slow.sort((q, r) => r.time - q.time).slice(0, 10),
         cpu_ms: {react: +(ms[0] / n).toFixed(1), geometry: +(ms[1] / n).toFixed(1)}, draw_ms: +((1000 * drawing) / n).toFixed(2), mb_per_frame: +(bytes / n / 2 ** 20).toFixed(2), threads: this.threads.count};
     });
   }
@@ -261,20 +320,4 @@ export class Studio {
     this._drawer.p.stdin.end();
     await this._drawer.gone;
   }
-}
-
-/** Pictures side by side as one JPEG or PNG; they may differ in size. */
-export function sheet(images, {cols = 1, file, type = 'jpg', quality = 4}) {
-  const w = Math.max(...images.map((im) => im.width)), h = Math.max(...images.map((im) => im.height)), rows = Math.ceil(images.length / cols), gap = images.length > 1 ? 4 : 0;
-  const W = cols * w + (cols - 1) * gap, H = rows * h + (rows - 1) * gap, out = Buffer.alloc(W * H * 3, 24);
-  images.forEach((im, i) => {
-    const x = (i % cols) * (w + gap), y = Math.floor(i / cols) * (h + gap);
-    for (let r = 0; r < im.height; r++) im.rgb.copy(out, ((y + r) * W + x) * 3, r * im.width * 3, (r + 1) * im.width * 3);
-  });
-  const args = ['-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', `${W}x${H}`, '-i', '-', '-frames:v', '1'];
-  if (file) fs.mkdirSync(path.dirname(path.resolve(file)), {recursive: true});
-  const r = spawnSync('ffmpeg', [...args, ...(type === 'png' ? ['-c:v', 'png'] : ['-c:v', 'mjpeg', '-pix_fmt', 'yuvj444p', '-q:v', String(quality)]), '-f', 'image2pipe', '-'], {input: out, maxBuffer: 1 << 28, windowsHide: true});
-  if (r.status) throw new Error(String(r.stderr));
-  if (file) fs.writeFileSync(file, r.stdout);
-  return r.stdout;
 }

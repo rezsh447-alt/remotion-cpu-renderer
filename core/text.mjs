@@ -1,107 +1,55 @@
-/** Text as outlines: HarfBuzz shaping, bidirectional runs, the project's @fontsource fonts. */
-import fs from 'node:fs';
-import {createRequire} from 'node:module';
-import path from 'node:path';
-import zlib from 'node:zlib';
+/** Text as outlines: HarfBuzz shaping, bidirectional runs, and which font each sign is taken from. */
 import bidiFactory from 'bidi-js';
 import * as hb from 'harfbuzzjs';
 import {Cache} from './cache.mjs';
+import {any, own, system, useRules, wideOf} from './fonts.mjs';
 import {flatten, parsePath, Poly, stroke} from './geom.mjs';
 
 const bidi = bidiFactory();
-const MODULES = path.resolve(path.dirname(createRequire(path.join(process.cwd(), 'package.json')).resolve('react/package.json')), '..');
+/** The fonts that count from here on (see rule() in fonts.mjs). */
+export const useFonts = (rules) => void (useRules(rules) && lines.clear());
 
-function sfnt(woff) {
-  if (woff.toString('latin1', 0, 4) !== 'wOFF') return woff;
-  const n = woff.readUInt16BE(12), out = [], head = Buffer.alloc(12 + 16 * n);
-  woff.copy(head, 0, 4, 8);
-  head.writeUInt16BE(n, 4);
-  let at = head.length;
-  for (let i = 0; i < n; i++) {
-    const e = 44 + 20 * i, off = woff.readUInt32BE(e + 4), comp = woff.readUInt32BE(e + 8), size = woff.readUInt32BE(e + 12);
-    const raw = woff.subarray(off, off + comp), data = comp < size ? zlib.inflateSync(raw) : raw;
-    woff.copy(head, 12 + 16 * i, e, e + 4);
-    head.writeUInt32BE(woff.readUInt32BE(e + 16), 12 + 16 * i + 4);
-    head.writeUInt32BE(at, 12 + 16 * i + 8);
-    head.writeUInt32BE(size, 12 + 16 * i + 12);
-    const pad = Buffer.alloc((size + 3) & ~3);
-    data.copy(pad);
-    out.push(pad);
-    at += pad.length;
-  }
-  return Buffer.concat([head, ...out]);
-}
-
-/** The weights that the film loads, by family. */
-let loaded = {}, state = '';
-export function useFonts(fonts = {}) {
-  const now = JSON.stringify(fonts);
-  if (now === state) return;
-  state = now;
-  loaded = fonts;
-  lines.clear();
-}
-/** The weight a browser takes when the wanted one is not loaded (CSS Fonts, font matching). */
-function nearest(list, w) {
-  if (list.includes(w)) return w;
-  const up = list.filter((v) => v > w).sort((a, b) => a - b), down = list.filter((v) => v < w).sort((a, b) => b - a);
-  if (w >= 400 && w <= 500 && up[0] <= 500) return up[0];
-  return w > 500 ? up[0] ?? down[0] : down[0] ?? up[0];
-}
-
-const faces = new Map(), parts = new Map(), FIRST = ['arabic', 'latin', 'latin-ext'], rank = (s) => (FIRST.includes(s) ? FIRST.indexOf(s) : 3);
-/** The files a family comes in: arabic, latin and latin-ext first, then whatever else there is (cyrillic, greek ...). */
-function subsets(family) {
-  let v = parts.get(family);
-  if (!v) {
-    const dir = path.join(MODULES, '@fontsource', family, 'files'), names = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
-    v = [...new Set(names.map((n) => n.match(/^(.+)-\d+-normal\.woff$/)?.[1].slice(family.length + 1)).filter(Boolean))].sort((a, b) => rank(a) - rank(b) || (a < b ? -1 : 1));
-    parts.set(family, v);
-  }
+const sets = new Map();
+/** The OpenType features of a text: "tnum=1,liga=0". */
+function features(tags) {
+  let v = sets.get(tags);
+  if (!v) sets.set(tags, (v = tags.split(',').filter(Boolean).map((t) => new hb.Feature(t.slice(0, 4), Number(t.slice(5))))));
   return v;
 }
-const ranges = new Map();
-/** The signs that a browser takes from this file of a family (its unicode-range), or null for all it has. */
-function rangeOf(family, subset) {
-  let all = ranges.get(family);
-  if (!all) {
-    const file = path.join(MODULES, '@fontsource', family, 'unicode.json');
-    all = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
-    for (const k in all) all[k] = String(all[k]).split(',').map((q) => q.trim().replace(/^U\+/i, '').split('-').map((v) => parseInt(v, 16))).map(([a, b = a]) => [a, b]);
-    ranges.set(family, all);
+/** What the old `kern` table of a font says of letters that stand side by side: a Map from both to how much closer they go. Null when its newer
+ *  table (GPOS) has a word on that for the writing of the text. HarfBuzz is built without this here. */
+function pairs({face, near}, text) {
+  const kind = [['latn', /\p{Script=Latin}/u], ['cyrl', /\p{Script=Cyrillic}/u], ['grek', /\p{Script=Greek}/u], ['arab', /\p{Script=Arabic}/u], ['hebr', /\p{Script=Hebrew}/u]].map(([k, is]) => [k, text.search(is)]).filter(([, at]) => at >= 0).sort((a, b) => a[1] - b[1])[0]?.[0] ?? 'DFLT';
+  if (near.has(kind)) return near.get(kind);
+  let out = null;
+  const t = face.referenceTable('kern'), v = t?.length ? new DataView(t.buffer, t.byteOffset, t.byteLength) : null, scripts = face.getTableScriptTags('GPOS'), i = [kind, 'DFLT', 'dflt', 'latn'].map((k) => scripts.indexOf(k)).find((k) => k >= 0);
+  if (v && v.getUint16(0) === 0 && (i === undefined || !face.getLanguageFeatureTags('GPOS', i, 0xffff).includes('kern'))) {
+    out = new Map();
+    for (let k = 0, at = 4; k < v.getUint16(2) && at + 14 <= t.length; k++) {
+      // from left to right, a value for each pair
+      if ((v.getUint16(at + 4) & 0xff07) === 1) for (let n = v.getUint16(at + 6), o = at + 14; n-- > 0 && o + 6 <= t.length; o += 6) out.set(v.getUint32(o), (out.get(v.getUint32(o)) || 0) + v.getInt16(o + 4));
+      at += v.getUint16(at + 2);
+    }
   }
-  return all[subset] || null;
+  near.set(kind, out);
+  return out;
 }
-/** `italic`: the family's own slanted letters, when the film loads them. */
-function face(family, weight, subset, italic) {
-  const own = italic && loaded[`${family}-italic`], w = nearest(own || loaded[family] || loaded[`${family}-italic`], weight), style = own || !loaded[family] ? 'italic' : 'normal';
-  const file = path.join(MODULES, '@fontsource', family, 'files', `${family}-${subset}-${w}-${style}.woff`);
-  return faces.has(file) || fs.existsSync(file) ? Object.assign(open(file, w, (f) => sfnt(fs.readFileSync(f))), {slanted: style === 'italic', range: rangeOf(family, subset)}) : null;
-}
-function open(key, weight, read, index = 0) {
-  let f = faces.get(key);
-  if (f) return f;
-  const data = read(key);
-  const hbFace = new hb.Face(new hb.Blob(new Uint8Array(data)), index);
-  f = {font: new hb.Font(hbFace), upem: hbFace.upem, weight, glyphs: new Map(), known: new Map()};
-  const e = f.font.hExtents();
-  f.ascent = e.ascender / f.upem;
-  f.descent = -e.descender / f.upem;
-  faces.set(key, f);
-  return f;
-}
-
-function run(f, text, rtl) {
+function run(f, text, rtl, tags) {
   const b = new hb.Buffer();
   b.addText(text);
   b.guessSegmentProperties();
   b.setDirection(rtl ? hb.Direction.RTL : hb.Direction.LTR);
-  hb.shape(f.font, b);
-  return b.getGlyphInfosAndPositions();
+  hb.shape(f.font, b, tags ? features(tags) : undefined);
+  const out = b.getGlyphInfosAndPositions(), closer = out.length > 1 && !/kern=0/.test(tags) && pairs(f.own, text);
+  if (closer) for (let i = 0, k; i < out.length - 1; i = k) {
+    for (k = i + 1; k < out.length - 1 && !out[k].xAdvance; ) k++;
+    out[i].xAdvance += closer.get(out[i].codepoint * 65536 + out[k].codepoint) || 0;
+  }
+  return out;
 }
 const has = (f, ch) => {
   let v = f.known.get(ch);
-  if (v === undefined) f.known.set(ch, (v = (!f.range || f.range.some(([a, b]) => ch.codePointAt(0) >= a && ch.codePointAt(0) <= b)) && run(f, ch, false).every((g) => g.codepoint !== 0)));
+  if (v === undefined) f.known.set(ch, (v = (!f.range || f.range.some(([a, b]) => ch.codePointAt(0) >= a && ch.codePointAt(0) <= b)) && !!f.font && run(f, ch, false).every((g) => g.codepoint !== 0)));
   return v;
 };
 const glyph = (f, id) => {
@@ -156,22 +104,6 @@ const bolder = (f, id, px) => {
   return g;
 };
 
-/** Fonts of Windows that a film may name, by weight, and the general names as Chrome reads them. */
-const WINDOWS = {
-  arial: {400: 'arial.ttf', 700: 'arialbd.ttf', 900: 'ariblk.ttf'}, 'segoe ui': {300: 'segoeuil.ttf', 400: 'segoeui.ttf', 600: 'seguisb.ttf', 700: 'segoeuib.ttf', 900: 'seguibl.ttf'},
-  tahoma: {400: 'tahoma.ttf', 700: 'tahomabd.ttf'}, 'times new roman': {400: 'times.ttf', 700: 'timesbd.ttf'}, 'courier new': {400: 'cour.ttf', 700: 'courbd.ttf'},
-  'cambria math': {400: 'cambria.ttc', index: 1, widen: true}, 'segoe ui symbol': {400: 'seguisym.ttf'}, 'ms pgothic': {400: 'msgothic.ttc', index: 2, widen: true}, 'lucida sans unicode': {400: 'l_10646.ttf'},
-};
-const GENERAL = {'sans-serif': 'arial', serif: 'times new roman', monospace: 'courier new', 'system-ui': 'segoe ui', helvetica: 'arial', times: 'times new roman', courier: 'courier new'};
-const SLANTED = {arial: {400: 'ariali.ttf', 700: 'arialbi.ttf'}, 'segoe ui': {400: 'segoeuii.ttf', 700: 'segoeuiz.ttf'}, 'times new roman': {400: 'timesi.ttf', 700: 'timesbi.ttf'}, 'courier new': {400: 'couri.ttf', 700: 'courbi.ttf'}};
-function system(name, weight, italic) {
-  const files = (italic && SLANTED[name]) || WINDOWS[name];
-  if (!files || process.platform !== 'win32') return null;
-  const {index, widen = false, ...by} = files, w = nearest(Object.keys(by).map(Number), weight), file = path.join(process.env.WINDIR || 'C:/Windows', 'Fonts', by[w]);
-  if (!faces.has(file) && !fs.existsSync(file)) return null;
-  const f = open(file, w, (q) => fs.readFileSync(q), index);
-  return Object.assign(f, {system: true, widen, slanted: files === SLANTED[name]});
-}
 /** The font that Chrome takes on Windows for a sign that no font of the list has: asked of Chrome itself, sign by sign. */
 function spare(ch, weight) {
   const c = ch.codePointAt(0), from = (a, b) => c >= a && c <= b;
@@ -185,30 +117,47 @@ function spare(ch, weight) {
 }
 
 const weightOf = (w) => (w === 'bold' ? 700 : !w || w === 'normal' ? 400 : +w || 400);
-/** The faces that a font-family list stands for, in the order in which a letter is looked for in them. */
-function chain(family, weight, italic) {
+/** The fonts that a font-family list stands for, in the order in which a sign is looked for in them. */
+function chain(family, weight, italic, wide) {
   const out = [];
-  let unread = '';
   for (const q of String(family || '').split(',')) {
-    const k = q.trim().replace(/['"]/g, '').toLowerCase(), dir = k.replace(/\s+/g, '-');
-    if (loaded[dir] || loaded[`${dir}-italic`]) out.push(...subsets(dir).map((s) => face(dir, weight, s, italic)));
-    else out.push(system(GENERAL[k] || k, weight, italic));
-    if (!out.some(Boolean) && installed(k)) unread ||= k;
+    const k = q.trim().replace(/['"]/g, '').toLowerCase();
+    if (k) out.push(...(own(k, weight, italic, wide) || [system(k, weight, italic, wide)]));
   }
   // a browser ends every list with its standard font
-  const found = [...out, system('times new roman', weight, italic)].filter(Boolean);
-  // without a font of Windows, any font that the film loads is better than none
-  if (!found.length) found.push(...Object.keys(loaded).filter((dir) => !dir.endsWith('-italic')).flatMap((dir) => subsets(dir).map((s) => face(dir, weight, s, italic))).filter(Boolean));
+  const found = [...out, system('serif', weight, italic, wide)].filter(Boolean);
+  // without a font of the computer, any font of the film is better than none
+  if (!found.length) found.push(...any(weight, italic));
   if (!found.length) throw new Error(`No font for "${family}": import one, for example '@fontsource/inter/400.css'`);
-  return Object.assign(found, {unread});
+  return found;
 }
-let there = null;
-/** True when Windows seems to have the font `name`: a browser would draw with it, this file does not know it. */
-function installed(name) {
-  there ||= [path.join(process.env.WINDIR || 'C:/Windows', 'Fonts'), path.join(process.env.LOCALAPPDATA || '', 'Microsoft/Windows/Fonts')].flatMap((d) => (fs.existsSync(d) ? fs.readdirSync(d) : [])).map((f) => f.toLowerCase().replace(/[\s_-]/g, ''));
-  const k = name.replace(/[\s_-]/g, '');
-  return k.length > 2 && there.some((f) => f.startsWith(k));
+/** What a style says about the features and axes of its font. */
+const tunes = new Map(), NUMBERS = {'tabular-nums': 'tnum', 'proportional-nums': 'pnum', 'lining-nums': 'lnum', 'oldstyle-nums': 'onum', 'slashed-zero': 'zero', ordinal: 'ordn', 'diagonal-fractions': 'frac', 'stacked-fractions': 'afrc',
+  'small-caps': 'smcp', 'all-small-caps': 'smcp', 'petite-caps': 'pcap', unicase: 'unic', 'titling-caps': 'titl'};
+export function tune(s, spacing) {
+  const say = [s.fontVariant, s.fontVariantNumeric, s.fontVariantCaps, s.fontVariantLigatures, s.fontKerning === 'none' ? 'no-kern' : '', s.fontFeatureSettings, s.fontVariationSettings, s.fontStretch, s.fontSynthesis];
+  if (!spacing && !say.some((v) => v && v !== 'normal')) return NONE;
+  const key = `${spacing ? 1 : 0}|${say.join('|')}`;
+  let v = tunes.get(key);
+  if (!v) {
+    // letters that are set apart do not join into one sign
+    const tags = spacing ? {liga: 0, clig: 0} : {};
+    for (const w of say.slice(0, 5).join(' ').split(/\s+/)) {
+      if (NUMBERS[w]) tags[NUMBERS[w]] = 1;
+      if (w === 'all-small-caps') tags.c2sc = 1;
+      if (w === 'none' || w === 'no-common-ligatures') tags.liga = tags.clig = 0;
+      if (w === 'common-ligatures') tags.liga = tags.clig = 1;
+      if (w === 'none' || w === 'no-contextual') tags.calt = 0;
+      if (w === 'discretionary-ligatures') tags.dlig = 1;
+      if (w === 'no-kern') tags.kern = 0;
+    }
+    for (const [, tag, on] of String(s.fontFeatureSettings || '').matchAll(/["'](\w{4})["']\s*(on|off|\d+)?/g)) tags[tag] = on === 'off' ? 0 : on === 'on' || on === undefined ? 1 : Number(on);
+    v = {tags: Object.entries(tags).map(([k, n]) => `${k}=${n}`).join(','), axes: /["']/.test(s.fontVariationSettings || '') ? s.fontVariationSettings : '', wide: wideOf(s.fontStretch), fake: String(s.fontSynthesis || 'weight style')};
+    tunes.set(key, v);
+  }
+  return v;
 }
+const NONE = {tags: '', axes: '', wide: 100, fake: 'weight style'};
 const lines = new Cache(1e6, (L) => L.ops.length + 40);
 
 /** Puts pieces with bidirectional levels in the order they are seen, from left to right. */
@@ -235,13 +184,15 @@ export function inOrder(row, rtl) {
   }));
 }
 
-/** One line of text as path ops with its baseline at (0, 0) and its left edge at x = 0. `scale`: pixels for one unit. */
-export function layout(text, {family, weight, size, rtl = false, italic = false, spacing = 0, scale = 1}) {
+/** One line of text as path ops with its baseline at (0, 0) and its left edge at x = 0. `scale`: pixels for one unit; `apart`: every word and
+ *  every space for itself, so that a letter does not move closer to a space; `words`: how much wider every space is; `each`: is told the ops of every sign, where it stands and its font. */
+export function layout(text, {family, weight, size, rtl = false, italic = false, spacing = 0, words = 0, scale = 1, tags = '', axes = '', wide = 100, fake = 'weight style', apart = false, each}) {
   const w = weightOf(weight), px = Math.max(1, Math.round(size * scale));
-  let key = `${family}|${w}|${italic ? 'i' : ''}|${size}|${rtl}|${spacing}|${text}`, out = lines.get(key);
+  let key = `${family}|${w}|${italic ? 'i' : ''}|${size}|${rtl}|${spacing}|${words}|${tags}|${axes}|${wide}|${fake}|${apart ? 1 : ''}|${text}`, out = lines.get(key);
   if (out && out.bold && out.bold !== px) out = lines.get((key += `|${px}`));
-  if (out) return out;
-  const faces = chain(family, w, italic), [main] = faces;
+  if (out && !each) return out;
+  // the font that a space comes from gives the line its height
+  const faces = chain(family, w, italic, wide), main = faces.find((f) => has(f, ' ')) || faces.find((f) => f.font) || faces[0];
   const levels = bidi.getEmbeddingLevels(text, rtl ? 'rtl' : 'ltr').levels;
   const runs = [];
   // the font that is found for the first sign that is missing serves the next ones too, if it has them
@@ -256,33 +207,40 @@ export function layout(text, {family, weight, size, rtl = false, italic = false,
     }
     if (/\p{Emoji_Presentation}/u.test(ch)) colour += ch;
     const last = runs[runs.length - 1];
-    // a space goes with the word before it, but its width is that of the film's own font
-    if (last && last.level === levels[i] && (last.f === f || (/\s/.test(ch) && !last.f.system && !f.system))) last.text += ch;
+    if (last && last.level === levels[i] && last.f === f) last.text += ch;
     else runs.push({f, level: levels[i], text: ch});
     i += ch.length;
   }
   reorder(runs);
-  const ops = [], marks = [];
+  const ops = [], marks = [], starts = [], at = [];
   let x = 0;
   for (const r of runs) {
-    const k = size / r.f.upem, heavy = r.f.system ? w > r.f.weight + 200 : w >= 600 && r.f.weight < 600;
+    r.f = r.f.at(size, axes);
+    const k = size / r.f.upem, heavy = w >= 600 && r.f.weight < 600 && fake.includes('weight');
     // without slanted letters a browser leans the upright ones
-    const slant = italic && !r.f.slanted ? 0.25 : 0;
+    const slant = italic && !r.f.slanted && fake.includes('style') ? 0.25 : 0;
     // letters that join are not set apart: a browser leaves out the spacing there
     const joined = spacing && /\p{Script=Arabic}/u.test(r.text);
     if (heavy) bold = px;
-    for (const g of run(r.f, r.text, r.level % 2 === 1)) {
+    const back = r.level % 2 === 1, pieces = apart ? r.text.split(/(\s)/).filter(Boolean) : [r.text], blank = words && /[\s\u00a0]/.test(r.text) ? run(r.f, ' ', false)[0]?.codepoint : -1;
+    for (const g of (back ? pieces.reverse() : pieces).flatMap((q) => run(r.f, q, back, tags))) {
       const src = heavy ? bolder(r.f, g.codepoint, px) : glyph(r.f, g.codepoint), dx = x + g.xOffset * k, dy = -g.yOffset * k, from = ops.length;
+      starts.push(from);
+      at.push(dx);
       for (let q = 0; q < src.length; ) {
         const op = src[q++];
         ops.push(op);
         for (let c = op === 2 ? 3 : op === 3 ? 0 : 1; c > 0; c--, q += 2) ops.push(dx + (src[q] + slant * src[q + 1]) * k, dy - src[q + 1] * k);
       }
       if (dy) marks.push([from, ops.length, dy]);
-      x += g.xAdvance * k + (g.xAdvance && !joined ? spacing : 0);
+      if (each) each(ops.slice(from), dx, dy, r.f);
+      x += (g.xAdvance + (heavy && r.f.widen && src.length ? Math.round(r.f.upem / 50) : 0)) * k + (g.xAdvance && !joined ? spacing : 0) + (g.codepoint === blank ? words : 0);
     }
   }
-  out = {ops, marks, width: x, ascent: main.ascent * size, descent: main.descent * size, missing, colour, bold, unread: faces.unread};
+  // {up, down, between} of the fonts that its letters come from: a line that is as high as they need asks for all of them
+  const high = [...new Set([main, ...runs.map((r) => r.f)])].map((f) => ({up: f.ascent * size, down: f.descent * size, between: f.gap * size}));
+  // `starts`, `at`: where each sign begins in `ops`, and where it stands
+  out = {ops, marks, starts, at, main, width: x, ascent: high[0].up, descent: high[0].down, high, missing, colour, bold};
   lines.set(key, out);
   return out;
 }

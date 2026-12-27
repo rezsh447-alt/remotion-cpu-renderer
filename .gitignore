@@ -3,3 +3,4 @@ native/build/
 out/
 test/public/chrome/*.mp4
 test/public/chrome/*.webm
+test/public/chrome/*.wav

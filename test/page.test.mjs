@@ -17,7 +17,7 @@ after(async () => {
 /** A picture of 200 x 100; the result reads its colours as "#rrggbb" and carries what was said. */
 const draw = async (body, head = '', from = HOME) => {
   const p = await bundle(`import React from 'react';\nimport '@fontsource/vazirmatn/400.css';\n${head}\nexport default {width: 200, height: 100, fps: 24, frames: 1, draw: () => <>${body}</>};`, from, 'page');
-  const [s] = await studio.stills(p, [0], {dither: 0, background: '#ffffff'}), at = (x, y) => `#${s.rgb.subarray((y * 200 + x) * 3, (y * 200 + x) * 3 + 3).toString('hex')}`;
+  const [s] = await studio.stills(p, [0], {dither: 0, background: '#ffffff'}), at = (x, y) => `#${s.data.subarray((y * 200 + x) * 3, (y * 200 + x) * 3 + 3).toString('hex')}`;
   return Object.assign(at, {said: s.warnings});
 };
 const box = (c, more = '') => `<div style={{background: '${c}', ${more}}} />`, R = '#ff0000', G = '#00ff00', B = '#0000ff', W = '#ffffff';

@@ -11,7 +11,7 @@ async function draw(body, frames = [0], options = {}) {
   const p = await bundle(`import React from 'react';\nimport '@fontsource/vazirmatn/400.css';\nexport default {width: 200, height: 100, fps: 24, frames: 100, draw: (f) => <svg width={200} height={100} viewBox="0 0 200 100"><rect width={200} height={100} fill="#fff" />${body}</svg>};`, HOME, 'test');
   const r = await studio.stills(p, frames, {dither: 0, ...options});
   r.forEach((q) => assert.deepEqual(q.warnings, []));
-  return r.map((q) => ({...q, at: (x, y) => [...q.rgb.subarray((y * q.width + x) * 3, (y * q.width + x) * 3 + 3)]}));
+  return r.map((q) => ({...q, at: (x, y) => [...q.data.subarray((y * q.width + x) * 3, (y * q.width + x) * 3 + 3)]}));
 }
 const close = (a, b, tol = 2) => assert.ok(a.every((v, i) => Math.abs(v - b[i]) <= tol), `${a} is not ${b}`);
 
@@ -19,7 +19,7 @@ test('coverage is exact: a black shape darkens by its area', async () => {
   for (const [body, area] of [['<circle cx={60.3} cy={50.7} r={31.4} />', Math.PI * 31.4 ** 2], ['<rect x={10.25} y={20.5} width={80.5} height={40.25} />', 80.5 * 40.25], ['<path d="M20 90L100.5 10.2L170.3 80.8Z" />', Math.abs((80.5 * -9.2 - 150.3 * -79.8) / 2)]]) {
     const [p] = await draw(body);
     let sum = 0;
-    for (const v of p.rgb) sum += (255 - v) / 255 / 3;
+    for (const v of p.data) sum += (255 - v) / 255 / 3;
     assert.ok(Math.abs(sum - area) < area * 0.003, `${sum} is not ${area}`);
   }
 });
@@ -51,7 +51,7 @@ test('gradients and blend modes', async () => {
 test('a blur keeps the amount of ink', async () => {
   const [p] = await draw('<g style={{filter: "blur(6px)"}}><rect x={80} y={30} width={40} height={40} /></g>');
   let sum = 0;
-  for (const v of p.rgb) sum += (255 - v) / 255 / 3;
+  for (const v of p.data) sum += (255 - v) / 255 / 3;
   assert.ok(Math.abs(sum - 1600) < 12, `${sum} is not 1600`);
 });
 test('Persian text joins its letters and runs right to left', async () => {
@@ -75,7 +75,7 @@ test('a label that grows to its own size comes to rest on whole pixels without a
 });
 test('the same frame twice is the same bytes, whatever was drawn between', async () => {
   const body = '<g style={{filter: "drop-shadow(0 0 4px #00f)"}}><circle cx={f} cy={50} r={20} fill="#f80" opacity={0.7} /></g>';
-  const hash = (q) => crypto.createHash('md5').update(q.rgb).digest('hex'), r = await draw(body, [40, 90, 40, 10, 40]);
+  const hash = (q) => crypto.createHash('md5').update(q.data).digest('hex'), r = await draw(body, [40, 90, 40, 10, 40]);
   assert.equal(new Set([0, 2, 4].map((i) => hash(r[i]))).size, 1);
   assert.notEqual(hash(r[0]), hash(r[1]));
 });

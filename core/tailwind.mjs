@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import {createRequire} from 'node:module';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
+import {gather, grounded} from './sheets.mjs';
 
 /** Every word of the bundled film that may be a class name. Tailwind passes over those that are none. */
 function words(text) {
@@ -18,7 +19,7 @@ export async function compile(files, text, home) {
   const out = [];
   for (const file of files) {
     const css = fs.readFileSync(file, 'utf8');
-    if (!uses.test(css)) out.push(inline(css, path.dirname(file)));
+    if (!uses.test(css)) out.push(await gather(css, path.dirname(file)));
     else {
       const need = createRequire(file), at = createRequire(path.join(home, 'package.json'));
       let pack;
@@ -32,17 +33,6 @@ export async function compile(files, text, home) {
   }
   return out.join('\n');
 }
-/** Plain CSS with the local files that it imports. */
-function inline(css, dir, depth = 0) {
-  return css.replace(/@import\s+(?:url\(\s*)?["']?([^"')\s;]+)["']?\s*\)?\s*(?:layer\(([^)]*)\)|(layer)(?=[\s;]))?([^;]*);/g, (all, id, layer, bare, rest) => {
-    if (/^(https?:)?\/\//.test(id) || /^@fontsource/.test(id) || depth > 20) return /^@fontsource/.test(id) ? '' : all;
-    const file = id.startsWith('.') || fs.existsSync(path.join(dir, id)) ? path.join(dir, id) : createRequire(path.join(dir, 'x.js')).resolve(id);
-    let text = inline(fs.readFileSync(file, 'utf8'), path.dirname(file), depth + 1);
-    if (rest.trim()) text = `@media ${rest.trim()} {${text}}`;
-    return layer !== undefined || bare ? `@layer ${layer || ''} {${text}}` : text;
-  });
-}
-
 async function four(css, file, pack, text) {
   const own = path.dirname(pack), {compile: make} = await load(path.join(own, 'dist/lib.mjs')).then((m) => (m.compile ? m : import(pathToFileURL(path.join(own, 'dist/lib.mjs')).href)));
   const find = (id, base) => {
@@ -57,12 +47,12 @@ async function four(css, file, pack, text) {
     } catch { /* a file of a package */ }
     return need.resolve(id);
   };
-  const t = await make(css, {
+  const t = await make(grounded(css, path.dirname(file)), {
     base: path.dirname(file), from: file,
     loadStylesheet: async (id, base) => {
-      if (/^(https?:)?\/\//.test(id) || /^@fontsource/.test(id)) return {path: id, base, content: ''};
+      if (/^(https?:)?\/\//.test(id)) return {path: id, base, content: await gather(`@import url("${id}");`, base)};
       const f = find(id, base);
-      return {path: f, base: path.dirname(f), content: fs.readFileSync(f, 'utf8')};
+      return {path: f, base: path.dirname(f), content: grounded(fs.readFileSync(f, 'utf8'), path.dirname(f))};
     },
     loadModule: async (id, base) => {
       const f = id.startsWith('tailwindcss/') ? path.join(own, 'dist', `${{defaultTheme: 'default-theme', 'lib/util/flattenColorPalette': 'flatten-color-palette'}[id.slice(12)] || id.slice(12)}.mjs`) : createRequire(path.join(base, 'x.js')).resolve(id);
@@ -76,5 +66,5 @@ async function three(css, file, pack, text, home) {
   const need = createRequire(pack), postcss = need('postcss'), tailwind = need('./lib/index.js');
   const config = ['js', 'cjs', 'mjs', 'ts'].map((e) => path.join(home, `tailwind.config.${e}`)).find((f) => fs.existsSync(f));
   const own = config ? need('./loadConfig.js')(config) : {}, run = (typeof tailwind === 'function' ? tailwind : tailwind.default)({...own, content: [{raw: words(text).join('\n'), extension: 'txt'}]});
-  return (await postcss([run]).process(inline(css, path.dirname(file)), {from: file})).css;
+  return (await postcss([run]).process(await gather(css, path.dirname(file)), {from: file})).css;
 }

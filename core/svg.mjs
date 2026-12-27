@@ -2,29 +2,36 @@
  *  have in common; html.mjs draws the boxes. */
 import fs from 'node:fs';
 import path from 'node:path';
+import {pathToFileURL} from 'node:url';
 import {Cache} from './cache.mjs';
 import {parseColor} from './color.mjs';
 import {sheetOf} from './css.mjs';
+import {ruled} from './decor.mjs';
+import {parseSvg} from './markup.mjs';
 import {fileOf, frameAt, media, seekTo} from './media.mjs';
-import {dashed, ellipsePath, flatten, ID, inv, mul, parsePath, parseTransform, pointsPath, Poly, polyLength, rectPath, scaleOf, strange, stroke} from './geom.mjs';
+import {dashed, ellipsePath, flatten, ID, inv, mul, parsePath, parseTransform, pointsPath, Poly, polyLength, rectPath, roundPath, scaleOf, stroke} from './geom.mjs';
 import {Boxes, grow, inked, mapBox, position, veiled} from './html.mjs';
 import {Layout} from './layout.mjs';
 import {Grow, Pass, TH, tidy, TW} from './raster.mjs';
-import {inOrder, layout} from './text.mjs';
+import {Waiting} from './remote.mjs';
+import {shapeOf} from './shapes.mjs';
+import {gathered, grounded} from './sheets.mjs';
+import {inOrder, layout, tune, useFonts} from './text.mjs';
 import {len, longhands, num, part, setView, split} from './values.mjs';
 
 const TOL = 0.08, FINE = 0.05;
 const INHERIT = ['fill', 'stroke', 'strokeWidth', 'strokeLinecap', 'strokeLinejoin', 'strokeMiterlimit', 'strokeDasharray', 'strokeDashoffset',
-  'fillOpacity', 'strokeOpacity', 'fillRule', 'clipRule', 'color', 'fontFamily', 'fontSize', 'fontWeight', 'textAnchor', 'direction', 'visibility',
+  'fillOpacity', 'strokeOpacity', 'fillRule', 'clipRule', 'color', 'fontFamily', 'fontSize', 'fontWeight', 'textAnchor', 'direction', 'visibility', 'wordSpacing', 'textIndent', 'textAlignLast', 'overflowWrap', 'wordBreak', 'textWrapStyle', 'textWrapMode', 'tabSize', 'MozTabSize',
   'paintOrder', 'letterSpacing', 'textAlign', 'lineHeight', 'WebkitTextStroke', 'textShadow', 'whiteSpace',
-  'fontStyle', 'textTransform', 'textDecoration', 'textDecorationColor', 'textDecorationStyle', 'textDecorationThickness', 'textUnderlineOffset',
-  'WebkitTextFillColor', 'WebkitTextStrokeWidth', 'WebkitTextStrokeColor', 'listStyleType'];
+  'fontStyle', 'textTransform', 'decor', 'textDecorationSkipInk', 'textUnderlinePosition', 'textUnderlineOffset',
+  'WebkitTextFillColor', 'WebkitTextStrokeWidth', 'WebkitTextStrokeColor', 'listStyleType',
+  'fontVariant', 'fontVariantNumeric', 'fontVariantCaps', 'fontVariantLigatures', 'fontKerning', 'fontFeatureSettings', 'fontVariationSettings', 'fontStretch', 'fontSynthesis', 'imageRendering'];
 /** The other properties this file reads, and those that change nothing in a finished picture. One that is not here is
  *  reported, so that a picture never lacks something in silence. */
 const KNOWN = `children key ref id style d x y width height cx cy r rx ry x1 y1 x2 y2 points pathLength transform transformOrigin transformBox opacity
   filter clipPath mask maskUnits maskContentUnits clipPathUnits mixBlendMode isolation display href xlinkHref src viewBox preserveAspectRatio overflow position left right top bottom inset margin
   background backgroundColor backgroundImage border borderRadius boxShadow objectFit objectPosition pointerEvents userSelect willChange shapeRendering textRendering
-  imageRendering WebkitFontSmoothing xmlns role alt dy dx
+  WebkitFontSmoothing xmlns role alt dy dx dangerouslySetInnerHTML
   className hidden lang dir title tabIndex htmlFor target rel type draggable loading decoding crossOrigin srcSet sizes controls muted loop autoPlay playsInline preload
   boxSizing minWidth maxWidth minHeight maxHeight aspectRatio zIndex flexGrow flexShrink flexBasis flexDirection flexWrap justifyContent justifyItems justifySelf
   alignContent alignItems alignSelf order rowGap columnGap gridTemplateColumns gridTemplateRows gridTemplateAreas gridAutoColumns gridAutoRows gridAutoFlow
@@ -32,8 +39,9 @@ const KNOWN = `children key ref id style d x y width height cx cy r rx ry x1 y1 
   outline outlineWidth outlineStyle outlineColor outlineOffset translate rotate scale verticalAlign textOverflow WebkitLineClamp WebkitBoxOrient content contain
   maskImage WebkitMaskImage WebkitMask maskSize maskPosition maskRepeat WebkitMaskSize WebkitMaskPosition WebkitMaskRepeat maskComposite WebkitMaskComposite maskMode maskClip maskOrigin
   float columnCount columns writingMode cursor transition transitionProperty transitionDuration transitionTimingFunction transitionDelay transformStyle backfaceVisibility
-  perspectiveOrigin contentVisibility appearance WebkitAppearance resize touchAction WebkitTapHighlightColor WebkitTextSizeAdjust textSizeAdjust MozOsxFontSmoothing WebkitUserSelect
-  fontFeatureSettings fontVariationSettings fontKerning textWrap textWrapStyle textWrapMode overflowWrap wordWrap listStylePosition listStyleImage borderCollapse colorScheme accentColor scrollBehavior tabSize clear WebkitTextDecoration WebkitHyphens hyphens`.split(/\s+/);
+  perspective perspectiveOrigin contentVisibility appearance WebkitAppearance resize touchAction WebkitTapHighlightColor WebkitTextSizeAdjust textSizeAdjust MozOsxFontSmoothing WebkitUserSelect
+  fontOpticalSizing fontDisplay textWrap wordWrap listStylePosition listStyleImage borderCollapse colorScheme accentColor scrollBehavior clear WebkitHyphens hyphens
+  textDecoration textDecorationLine textDecorationColor textDecorationStyle textDecorationThickness WebkitTextDecoration`.split(/\s+/);
 for (const s of ['Top', 'Right', 'Bottom', 'Left']) KNOWN.push(`padding${s}`, `margin${s}`, `border${s}Width`, `border${s}Style`, `border${s}Color`);
 for (const s of ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft']) KNOWN.push(`border${s}Radius`);
 const KEYS = new Map([...KNOWN.map((k) => [k, 2]), ...INHERIT.map((k) => [k, 1])]);
@@ -82,6 +90,30 @@ function polyBox(p) {
   for (let i = 0; i < p.n; i++) grow(b, p.x[i], p.y[i]);
   return b;
 }
+/** The box that a browser gives letters in a drawing, from the start of their baseline: as wide as they are set and as high as their
+ *  font, and what sticks out of that in whole dots. `k`: dots per pixel. */
+const cells = new WeakMap(), EDGE = process.platform === 'win32' ? 1 / 3 : 0;
+function cellsOf(L, k) {
+  let all = cells.get(L);
+  if (!all) cells.set(L, (all = new Map()));
+  let b = all.get(k);
+  if (b) return b;
+  all.set(k, (b = [0, -Math.round(L.ascent * k) / k, L.width, Math.round(L.descent * k) / k]));
+  L.starts.forEach((from, i) => {
+    const q = polyBox(flatten(L.ops.slice(from, L.starts[i + 1]), ID, new Poly(64), 0.02)), x = L.at[i];
+    if (!(q[2] >= q[0])) return;
+    grow(b, x + Math.floor((q[0] - x) * k - EDGE) / k, Math.floor(q[1] * k) / k);
+    grow(b, x + Math.ceil((q[2] - x) * k + EDGE) / k, Math.ceil(q[3] * k) / k);
+  });
+  return b;
+}
+/** The box of all the pieces of a <text>. */
+const textBox = (parts, k) => parts.reduce((b, p) => {
+  const [x0, y0, x1, y1] = cellsOf(p.L, k);
+  grow(b, p.x + x0, p.base + y0);
+  grow(b, p.x + x1, p.base + y1);
+  return b;
+}, [Infinity, Infinity, -Infinity, -Infinity]);
 const lutCache = new Cache(2000);
 /** 256 premultiplied colours for a list of [offset, r, g, b, a] stops. CSS gradients blend premultiplied colours. */
 function lutFor(stops, css) {
@@ -156,6 +188,21 @@ const mixTo = (m, k) => m.map((v, i) => v * k + (i % 6 ? 0 : 1 - k));
 const SEPIA = [0.393, 0.769, 0.189, 0, 0, 0.349, 0.686, 0.168, 0, 0, 0.272, 0.534, 0.131, 0, 0, 0, 0, 0, 1, 0];
 const scaleMatrix = (k, b = 0) => [k, 0, 0, 0, b, 0, k, 0, 0, b, 0, 0, k, 0, b, 0, 0, 0, 1, 0];
 
+const drawings = new Map();
+/** An SVG file: {n: its tree with its own styles, size: the size it has by itself}. */
+function drawing(file) {
+  let v = drawings.get(file);
+  if (!v) {
+    const css = [], source = fs.readFileSync(file, 'utf8').replace(/<style[^>]*>([\s\S]*?)<\/style>/gi, (_, q) => (css.push(q.replace(/<!\[CDATA\[|\]\]>/g, '')), '')), n = parseSvg(source);
+    const {viewBox, width, height} = n.p, [, , bw, bh] = String(viewBox || '').split(/[\s,]+/).map(Number), r = bw > 0 && bh > 0 ? bw / bh : 0, own = (q) => (/%$/.test(q || '') ? undefined : len(q));
+    let [w, h] = [own(width), own(height)];
+    if (w === undefined && h === undefined) [w, h] = !r ? [300, 150] : r > 2 ? [300, 300 / r] : [150 * r, 150];
+    v = {n: css.length ? sheetOf(css.join('\n'), w || 300, h || 150).sheet.apply([n]).nodes[0] : n, size: [w ?? (r ? h * r : 300), h ?? (r ? w / r : 150)], moves: /<(animate|animateTransform|animateMotion|set)\b|@keyframes/.test(source)};
+    drawings.set(file, v);
+  }
+  return v;
+}
+const vector = (file) => /\.svg$/i.test(file);
 const sizes = new Map();
 /** Width and height of a PNG or JPEG file, or null. */
 function imageSize(file) {
@@ -203,6 +250,12 @@ export class Frame extends Boxes {
     this.ids = new Map();
     this.scopes = new Map();
     this.warnings = new Set();
+    /** What is still on its way from the network: the frame has to be drawn again when it is there. */
+    this.waits = [];
+    /** How far what is drawn now lies from the whole pixels that a browser counts from: in a box that is turned or grown they begin at its corner. */
+    this.off = [0, 0];
+    /** What the transforms of this frame do in space. */
+    this.deep = {};
     this.a = new Poly();
     this.b = new Poly();
     this.d = new Poly();
@@ -290,35 +343,51 @@ export class Frame extends Boxes {
     return undefined;
   }
 
-  /** Draws the whole tree and returns the message for the drawing process. `room(n)` gives n bytes to write into. */
-  render(tree, background, room = (n) => new Uint8Array(n), css = '') {
-    let nodes = Array.isArray(tree) ? tree : [tree], base = {};
+  /** Lays the whole tree out: {top: the outermost box, nodes: the tree with its styles, base: what <body> hands down}. `css`: the film's
+   *  style sheet, `fonts`: the fonts that it has loaded itself. */
+  place(tree, css = '', fonts = []) {
+    let nodes = Array.isArray(tree) ? tree : [tree], base = {}, own = [];
     setView(this.width, this.height);
     const more = [], look = (list) => {
-      for (const n of list) if (typeof n !== 'string') n.t === 'style' ? more.push(n.c.join('')) : look(n.c);
+      for (const n of list) if (typeof n !== 'string') {
+        if (n.t === 'style') more.push(this.sheet(n.p.dangerouslySetInnerHTML?.__html ?? n.c.join('')));
+        else if (n.t === 'link') /stylesheet/.test(n.p.rel || '') && more.push(this.sheet(`@import url("${n.p.href}");`));
+        else look(n.c);
+      }
     };
     look(nodes);
     if (css || more.length) {
-      const {sheet, said} = sheetOf([css, ...more].join('\n'), this.width, this.height), page = sheet.apply(nodes);
+      const {sheet, said} = sheetOf([/@import\b/.test(css) ? this.sheet(css) : css, ...more].join('\n'), this.width, this.height), page = sheet.apply(nodes);
       said.forEach((t) => this.warn(t));
       nodes = page.nodes;
+      own = sheet.fonts(this.publicDir);
       page.page.forEach((q, i) => (base = this.inherit({t: i ? 'body' : 'html', p: {}, c: []}, longhands(q), base, true)));
     }
+    useFonts(fonts.length ? [...own, ...fonts] : own);
     this.collect(nodes);
+    // a composition stands in a column, as in Remotion's own page
+    return {nodes, base, top: this.layout.root(nodes, base, {x: 0, y: 0, w: this.width, h: this.height}, {display: 'flex', flexDirection: 'column'})};
+  }
+  /** A style sheet that a film has written into its page. */
+  sheet(text) {
+    return /@import\b/.test(text) ? gathered(text.replace(/public:/g, () => `${pathToFileURL(this.publicDir).href}/`), this.publicDir) : grounded(text, this.publicDir);
+  }
+  /** Draws the whole tree and returns the message for the drawing process. `room(n)` gives n bytes to write into. */
+  render(tree, background, room = (n) => new Uint8Array(n), css = '', fonts = []) {
+    const {top, base} = this.place(tree, css, fonts);
     const main = this.alloc(this.w, this.h), pass = new Pass(this.w, this.h, 0, 0, this.segs);
     const st = {pass, m: [this.scale, 0, 0, this.scale, 0, 0], s: base, alpha: 1, box: {x: 0, y: 0, w: this.width, h: this.height}};
     if (background) this.rect(st, 0, 0, this.width, this.height, background);
-    // a composition stands in a column, as in Remotion's own page
-    this.inside(this.layout.root(nodes, base, st.box, {display: 'flex', flexDirection: 'column'}), st);
+    this.inside(top, st);
     this.close(pass, main);
-    for (const t of strange) this.warn(`transform ${t}() is not drawn`);
-    strange.clear();
+    const {eye, stage, out, back, far} = this.deep;
+    if (far || (eye && out) || (stage && (out || back))) this.warn('a transform with depth (perspective or preserve-3d) is drawn flat');
     const {bytes, segs} = this, luts = (bytes.n + 15) & ~15, edges = luts + 4096 * Math.max(1, this.luts.size), blob = room(edges + 2 * segs.n);
     blob.set(bytes.view());
     for (const {index, data} of this.luts.values()) new Float32Array(blob.buffer, blob.byteOffset + luts + 4096 * index, 1024).set(data);
     new Int16Array(blob.buffer, blob.byteOffset + edges, segs.n).set(segs.view());
     tidy();
-    return {head: {w: this.w, h: this.h, main, pool: this.pool, luts, segs: edges, steps: this.steps, bytes: blob.byteLength}, blob, warnings: [...this.warnings]};
+    return {head: {w: this.w, h: this.h, main, pool: this.pool, luts, segs: edges, steps: this.steps, bytes: blob.byteLength}, blob, warnings: [...this.warnings], waits: this.waits};
   }
 
   style(p, s) {
@@ -336,7 +405,12 @@ export class Frame extends Boxes {
       }
     };
     read(p);
-    if (p.style) read(p.style);
+    const q = p.style;
+    if (q) read(q);
+    if (p.textDecoration !== undefined || (q && (q.textDecorationLine !== undefined || q.textDecoration !== undefined || q.WebkitTextDecoration !== undefined))) {
+      const {textDecoration, textDecorationLine} = p, own = longhands({textDecoration, textDecorationLine}, q);
+      if (own.textDecorationLine !== 'none') put('decor', ruled(own, out, s.decor));
+    }
     return out;
   }
 
@@ -353,9 +427,13 @@ export class Frame extends Boxes {
     if (typeof out.letterSpacing === 'string') out.letterSpacing = len(out.letterSpacing, size, size) || 0;
     if (typeof out.lineHeight === 'string' && !/^[\d.]+$/.test(out.lineHeight) && out.lineHeight !== 'normal') out.lineHeight = `${len(out.lineHeight, size, size) ?? size * 1.2}px`;
     if (/^currentcolor$/i.test(out.color)) out.color = s.color;
+    // what stands apart from the text round it does not take its lines
+    if (s.decor && (/^(-webkit-)?inline-/.test(css.display ?? (n.t === 'button' ? 'inline-block' : '')) || /absolute|fixed/.test(css.position) || (css.float && css.float !== 'none') || n.t === 'svg')) out.decor = out.decor === s.decor ? undefined : out.decor.slice(-1);
     if (n.p.dir && css.direction === undefined) out.direction = n.p.dir;
-    if (out.fontWeight === 'bolder') out.fontWeight = (s.fontWeight || 400) >= 600 ? 900 : 700;
-    if (out.fontWeight === 'lighter') out.fontWeight = (s.fontWeight || 400) >= 600 ? 400 : 100;
+    if (/^(bold|light)er$/.test(out.fontWeight)) {
+      const w = {bold: 700, normal: 400}[s.fontWeight] ?? (Number(s.fontWeight) || 400);
+      out.fontWeight = out.fontWeight === 'bolder' ? (w < 350 ? 400 : w < 550 ? 700 : Math.max(w, 900)) : w < 550 ? Math.min(w, 100) : w < 750 ? 400 : 700;
+    }
     return out;
   }
   /** Width, height and their ratio of an element that is a picture. */
@@ -402,6 +480,8 @@ export class Frame extends Boxes {
       if (t) m = get(p, 'transformOrigin') ? this.about(m, t, get(p, 'transformOrigin'), {x: 0, y: 0, w: this.width, h: this.height}, n, st) : mul(m, parseTransform(t));
     }
     if (!(Math.abs(m[0] * m[3] - m[1] * m[2]) > 1e-12)) return;
+    const whole = this.off;
+    this.off = m.off || whole;
     // a word that grows in its line keeps standing on whole pixels, as the line does
     const rest = m === st.m ? st.rest : b && /^inline/.test(b.css.display || '') ? st.rest ?? this.upright(st.m) : undefined;
     const next = {...st, m, box, s, rest}, pass = st.pass, veil = b && veiled(b.css);
@@ -425,6 +505,7 @@ export class Frame extends Boxes {
       pass.end(alpha, blend);
     }
     pass.clip = clipBefore;
+    this.off = whole;
   }
 
   /** True when a shape paints once, so its opacity can go into the paint. */
@@ -440,8 +521,14 @@ export class Frame extends Boxes {
       box = {x: b[0], y: b[1], w: b[2] - b[0], h: b[3] - b[1]};
     }
     const x = box.x + num(ox, box.w), y = box.y + num(oy, box.h);
-    const css = String(t).replace(/translate(X|Y|3d)?\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/g, (_, a, v) => `translate${a === '3d' ? '' : a || ''}(${split(v, ',').slice(0, 2).map((q, i) => num(q, a === 'Y' || i ? box.h : box.w)).join(',')})`);
-    return mul(mul(mul(m, [1, 0, 0, 1, x, y]), parseTransform(css)), [1, 0, 0, 1, -x, -y]);
+    const css = String(t).replace(/translate(X|Y|3d)?\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/g, (_, a, v) => `translate${a || ''}(${split(v, ',').map((q, i) => num(q, i > 1 ? 0 : a === 'Y' || i ? box.h : box.w)).join(',')})`), q = parseTransform(css);
+    if (q.deep) {
+      for (const k in q.deep) this.deep[k] ||= q.deep[k];
+      if (num(split(String(origin))[2])) this.deep.far = true;
+    }
+    const now = mul(mul(mul(m, [1, 0, 0, 1, x, y]), q), [1, 0, 0, 1, -x, -y]);
+    now.back = q.deep?.back;
+    return now;
   }
 
   content(n, st) {
@@ -454,10 +541,12 @@ export class Frame extends Boxes {
     }
     if (t === 'g' || t === 'a' || t === 'switch') for (const c of n.c) this.node(c, st);
     else if (t === 'foreignObject') {
-      const {pass} = st, before = pass.clip, at = {x: num(p.x), y: num(p.y), w: num(p.width, st.box.w), h: num(p.height, st.box.h)};
+      const {pass} = st, before = pass.clip, at = {x: num(p.x), y: num(p.y), w: num(p.width, st.box.w), h: num(p.height, st.box.h)}, {off} = this;
+      this.off = [0, 0];
       if (get(p, 'overflow') !== 'visible') this.clipRect(pass, st.m, at);
       this.inside(this.layout.root(n.c, st.s, at), {...st, svg: false, box: at});
       pass.clip = before;
+      this.off = off;
     } else if (t === 'svg') this.svg(n, st);
     else if (t === 'use') {
       const target = this.find(String(p.href || p.xlinkHref || '').slice(1));
@@ -572,7 +661,7 @@ export class Frame extends Boxes {
     const g = this.find(id);
     if (!g) return void this.warn(`No paint #${id}`);
     this.read(g);
-    if (g.t === 'pattern') return this.pattern(g, st, alpha, ops);
+    if (g.t === 'pattern') return this.pattern(g, st, alpha, box || opsBox(ops));
     let src = g;
     for (let i = 0; i < 5 && !src.c.some((c) => c.t === 'stop'); i++) src = this.find(String(src.p.href || src.p.xlinkHref || '').slice(1)) || {c: [{t: 'stop'}], p: {}, none: 1};
     if (src.none) return null;
@@ -617,14 +706,15 @@ export class Frame extends Boxes {
     return {index: pass.paint(rec), opaque: e.opaque && alpha >= 1};
   }
 
-  image(pass, off, w, h, m, alpha, repeat) {
+  /** A picture as a paint. `beyond` its edges there is nothing (0), it again (1), or its edge goes on (2); 3: its edge goes on, and its pixels stay squares. */
+  image(pass, off, w, h, m, alpha, beyond = 0) {
     const index = pass.paint([3, 0, 0, 0, alpha, m[0], m[2], m[4], m[1], m[3], m[5]]);
-    [repeat ? 1 : 0, off, w, h].forEach((v, i) => pass.setInt(index, 11 + i, v));
+    [beyond, off, w, h].forEach((v, i) => pass.setInt(index, 11 + i, v));
     return index;
   }
 
-  pattern(g, st, alpha, ops) {
-    const p = g.p, user = p.patternUnits === 'userSpaceOnUse', b = opsBox(ops), bw = b[2] - b[0], bh = b[3] - b[1];
+  pattern(g, st, alpha, b) {
+    const p = g.p, user = p.patternUnits === 'userSpaceOnUse', bw = b[2] - b[0], bh = b[3] - b[1];
     const x = user ? num(p.x) : b[0] + num(p.x) * bw, y = user ? num(p.y) : b[1] + num(p.y) * bh;
     const w = user ? num(p.width) : num(p.width) * bw, h = user ? num(p.height) : num(p.height) * bh;
     if (!(w > 0 && h > 0)) return null;
@@ -634,7 +724,7 @@ export class Frame extends Boxes {
     for (const c of g.c) this.node(c, {...st, pass: sub, m: fit, s: {}, svg: true, alpha: 1});
     this.close(sub, off);
     const back = mul(fit, inv(mul([1, 0, 0, 1, -st.pass.ox, -st.pass.oy], m)));
-    return {index: this.image(st.pass, off, W, H, back, alpha, true), opaque: false};
+    return {index: this.image(st.pass, off, W, H, back, alpha, 1), opaque: false};
   }
 
   rect(st, x, y, w, h, color, alpha = 1, radius = 0) {
@@ -647,30 +737,26 @@ export class Frame extends Boxes {
     pass.clip = pass.addClip(pass.cover(flatten(rectPath(b.x, b.y, b.w, b.h, ...(b.r || [0])), m, this.a.clear(), TOL)));
   }
 
+  /** What `clip-path` and `mask` count from: the box of an element of a page, or what an element of a drawing covers. */
+  ground(n, st, which) {
+    if (st.lay) return this.around(st.lay, which);
+    if (which === 'view-box') return {x: 0, y: 0, w: st.box.w, h: st.box.h, r: null};
+    const [x0, y0, x1, y1] = this.bounds(n, ID, st.s, /^(fill|content|padding)-box$/.test(which) || 'line', scaleOf(st.m)) || [0, 0, 0, 0];
+    return {x: x0, y: y0, w: x1 - x0, h: y1 - y0, r: null};
+  }
   clip(value, n, st) {
     const id = refOf(value), {pass} = st;
     if (!id) {
-      const f = String(value).match(/^(inset|circle|polygon|path)\((.*)\)$/);
+      const parts = split(value), own = parts.find((q) => /\(/.test(q)), which = parts.find((q) => /-box$/.test(q)), b = this.ground(n, st, which);
+      const f = own ? shapeOf(own, b, num(st.s.fontSize, 16, 16)) : which && {ops: b.r ? roundPath(b.x, b.y, b.w, b.h, b.r) : rectPath(b.x, b.y, b.w, b.h)};
       if (!f) return this.warn(`clip-path ${value} is not supported`);
-      const b = st.box, v = split(f[2], f[1] === 'polygon' ? ',' : ' ');
-      let ops;
-      if (f[1] === 'inset') {
-        const q = v.slice(0, v.indexOf('round') < 0 ? 4 : v.indexOf('round')), [t, r = t, o = t, l = r] = q;
-        ops = rectPath(b.x + num(l, b.w), b.y + num(t, b.h), b.w - num(l, b.w) - num(r, b.w), b.h - num(t, b.h) - num(o, b.h), num(v[v.indexOf('round') + 1] * (v.includes('round') ? 1 : 0)));
-      } else if (f[1] === 'circle') ops = ellipsePath(b.x + num(v[2] ?? '50%', b.w), b.y + num(v[3] ?? '50%', b.h), num(v[0], Math.min(b.w, b.h)), num(v[0], Math.min(b.w, b.h)));
-      else if (f[1] === 'polygon') ops = pointsPath(v.map((q) => q.split(/\s+/)).flatMap(([x, y]) => [[b.x + num(x, b.w), b.y + num(y, b.h)]]), true);
-      else ops = parsePath(f[2].replace(/['"]/g, ''));
-      pass.clip = pass.addClip(pass.cover(flatten(ops, st.m, this.a.clear(), TOL)));
+      pass.clip = pass.addClip(pass.cover(flatten(f.ops, f.m ? mul(st.m, f.m) : st.m, this.a.clear(), TOL), f.evenodd));
       return;
     }
     const c = this.find(id);
     if (!c) return this.warn(`No clip #${id}`);
     this.read(c);
-    let m = st.m;
-    if (c.p.clipPathUnits === 'objectBoundingBox') {
-      const b = this.bounds(n, ID, st.s, true) || [0, 0, 1, 1];
-      m = mul(m, [b[2] - b[0], 0, 0, b[3] - b[1], b[0], b[1]]);
-    }
+    let m = this.within(n, st, c.p.clipPathUnits);
     if (c.p.transform) m = mul(m, parseTransform(c.p.transform));
     if (get(c.p, 'clipPath')) this.clip(get(c.p, 'clipPath'), n, st);
     const p = new Poly(256);
@@ -707,33 +793,48 @@ export class Frame extends Boxes {
     p.y.subarray(from, p.n).reverse();
   }
 
+  /** The matrix for what stands in a <clipPath> or a <mask>: in units of the box that is clipped, or from the corner of an element of a page. */
+  within(n, st, units) {
+    const b = units === 'objectBoundingBox' ? this.ground(n, st, st.lay ? 'border-box' : 'fill-box') : null;
+    return b ? mul(st.m, b.w || b.h ? [b.w, 0, 0, b.h, b.x, b.y] : ID) : st.lay ? mul(st.m, [1, 0, 0, 1, st.lay.X, st.lay.Y]) : st.m;
+  }
   mask(id, n, st) {
     const k = this.find(id), {pass} = st;
     if (!k) return this.warn(`No mask #${id}`);
     this.read(k);
     pass.begin();
     const before = pass.clip, p = k.p;
-    let m = st.m;
-    if (p.maskUnits === 'userSpaceOnUse' && p.width !== undefined) this.clipRect(pass, m, {x: num(p.x, st.box.w), y: num(p.y, st.box.h), w: num(p.width, st.box.w), h: num(p.height, st.box.h)});
-    if (p.maskContentUnits === 'objectBoundingBox') {
-      const b = this.bounds(n, ID, st.s, true) || [0, 0, 1, 1];
-      m = mul(m, [b[2] - b[0], 0, 0, b[3] - b[1], b[0], b[1]]);
-    }
-    for (const c of k.c) this.node(c, {...st, m, s: this.style(p, {}), alpha: 1, svg: true});
+    const m = this.within(n, st, p.maskContentUnits);
+    // what the mask does not reach is not seen: a tenth more than the box on every side, unless it says otherwise
+    const user = p.maskUnits === 'userSpaceOnUse', W = user ? st.box.w : 1, H = user ? st.box.h : 1;
+    this.clipRect(pass, this.within(n, st, user ? undefined : 'objectBoundingBox'), {x: num(p.x ?? '-10%', W), y: num(p.y ?? '-10%', H), w: num(p.width ?? '120%', W), h: num(p.height ?? '120%', H)});
+    for (const c of k.c) this.node(c, {...st, lay: undefined, m, s: this.style(p, {}), alpha: 1, svg: true});
     pass.clip = before;
     pass.endMask(get(p, 'maskType') === 'alpha');
   }
 
-  /** Bounding box of an element under m; strokes included unless `bare`. */
-  bounds(n, m, s, bare = false) {
+  /** Bounding box of an element under m. `bare` = true: without its strokes, 'line': with them, as they are drawn; otherwise a box that
+   *  surely holds all of it. `k`: dots per pixel, for letters. */
+  bounds(n, m, s, bare = false, k = scaleOf(m)) {
     const out = [Infinity, Infinity, -Infinity, -Infinity], p = this.e;
     const add = (e, m, s, top) => {
       if (typeof e === 'string' || HIDDEN.has(e.t) || get(e.p, 'display') === 'none' || num(get(e.p, 'opacity'), 1, 1) <= 0) return;
       const t = !top && get(e.p, 'transform'), q = t ? mul(m, parseTransform(t)) : m, r = top ? s : this.style(e.p, s);
       if (SHAPES.has(e.t)) {
-        const ops = e.t === 'text' ? this.line(e, {s: r, box: {w: this.width, h: this.height}}).ops : this.ops(e, {box: {w: this.width, h: this.height}});
-        flatten(ops, q, p.clear(), 0.5);
-        const b = polyBox(p), w = !bare && r.stroke && r.stroke !== 'none' ? (num(r.strokeWidth, 1, 1) / 2) * scaleOf(q) * (r.strokeLinejoin === 'round' ? 1 : 1.5) : 0;
+        const text = e.t === 'text' && this.line(e, {s: r, box: {w: this.width, h: this.height}}), ops = text ? text.ops : this.ops(e, {box: {w: this.width, h: this.height}});
+        flatten(ops, q, p.clear(), bare ? 0.02 : 0.5);
+        const width = bare !== true && r.stroke && r.stroke !== 'none' ? num(r.strokeWidth, 1, 1) : 0;
+        let b = polyBox(p), w = (width / 2) * scaleOf(q) * (r.strokeLinejoin === 'round' || bare ? 1 : 1.5);
+        if (text && text.parts.length) {
+          const c = mapBox(q, textBox(text.parts, k * scaleOf(q)));
+          if (bare) b = c;
+          else grow(b, c[0], c[1]), grow(b, c[2], c[3]);
+        } else if (bare === 'line' && width > 0 && ops.length) {
+          const line = polyBox(this.outline(ops, {s: r, m: q, pathLength: e.p.pathLength && num(e.p.pathLength)}, width));
+          grow(b, line[0], line[1]);
+          grow(b, line[2], line[3]);
+          w = 0;
+        }
         if (b[2] >= b[0]) {
           grow(out, b[0] - w, b[1] - w);
           grow(out, b[2] + w, b[3] + w);
@@ -894,7 +995,7 @@ export class Frame extends Boxes {
       return draw(st);
     }
     const p = f.p, user = p.filterUnits === 'userSpaceOnUse';
-    const b = this.bounds(n, ID, st.s, true);
+    const b = this.bounds(n, ID, st.s, true, scaleOf(st.m));
     if (!b) return;
     const bw = b[2] - b[0], bh = b[3] - b[1], X = (v, d) => (user ? num(v ?? d, st.box.w) : b[0] + num(v ?? d) * bw), Y = (v, d) => (user ? num(v ?? d, st.box.h) : b[1] + num(v ?? d) * bh);
     const x = X(p.x, '-10%'), y = Y(p.y, '-10%'), w = user ? num(p.width ?? '120%', st.box.w) : num(p.width ?? '120%') * bw, h = user ? num(p.height ?? '120%', st.box.h) : num(p.height ?? '120%') * bh;
@@ -1130,19 +1231,21 @@ export class Frame extends Boxes {
     };
     read(n, st.s);
     if (list.length) list[list.length - 1].w = list[list.length - 1].w.trimEnd();
-    let at = 0, base = 0;
+    let at = 0, base = 0, sum = 0;
     for (let i = 0, j; i < list.length; i = j) {
       for (j = i + 1; j < list.length && list[j].x === undefined && list[j].y === undefined; ) j++;
       const chunk = list.slice(i, j), seen = inOrder([...chunk], rtl), anchor = chunk[0].s.textAnchor || 'start';
       let left = 0, on = 0;
       for (const q of seen) {
-        q.L = layout(q.w, {family: q.s.fontFamily, weight: q.s.fontWeight, italic: /italic|oblique/.test(q.s.fontStyle), size: size(q.s), rtl: rtl || q.level % 2 === 1, spacing: em(q.s.letterSpacing, size(q.s)), scale: st.m ? scaleOf(st.m) : 1});
+        q.font = {family: q.s.fontFamily, weight: q.s.fontWeight, italic: /italic|oblique/.test(q.s.fontStyle), size: size(q.s), rtl: rtl || q.level % 2 === 1, spacing: em(q.s.letterSpacing, size(q.s)), words: em(q.s.wordSpacing, size(q.s)), scale: st.m ? scaleOf(st.m) : 1, ...tune(q.s, em(q.s.letterSpacing, size(q.s)))};
+        q.L = layout(q.w, q.font);
         this.missing(q.L);
         q.left = left;
         left += q.L.width;
       }
       for (const q of chunk) q.left += on += q.dx;
       const a = Math.min(...chunk.map((q) => q.left)), b = Math.max(...chunk.map((q) => q.left + q.L.width));
+      sum += b - a;
       const move = (chunk[0].x ?? at) + chunk[0].dx - (anchor === 'middle' ? (a + b) / 2 : (anchor === 'end') !== rtl ? b : a);
       for (const q of chunk) {
         base = (q.y ?? base) + q.dy;
@@ -1152,19 +1255,22 @@ export class Frame extends Boxes {
           own.push(op);
           for (let c = op === 2 ? 3 : op === 3 ? 0 : 1; c > 0; c--) own.push(q.left + move + from[k++], base + from[k++]);
         }
-        parts.push({ops: own, s: q.s, base, marks: q.L.marks});
+        parts.push({ops: own, s: q.s, base, marks: q.L.marks, x: q.left + move, L: q.L, font: q.font});
         for (const v of own) ops.push(v);
       }
       at = (rtl ? a : b) + move;
     }
-    return {ops, parts};
+    return {ops, parts, width: sum};
   }
 
   text(n, st) {
-    const {ops, parts} = this.line(n, st), whole = parts.length > 1 ? opsBox(ops) : undefined, seated = this.upright(st.m);
+    const {parts} = this.line(n, st), whole = parts.length && [st.s, ...parts.map((p) => p.s)].some((s) => refOf(s.fill) || refOf(s.stroke)) ? textBox(parts, scaleOf(st.m)) : undefined, seated = this.upright(st.m);
+    const lines = (p, after) => p.s.decor && this.decorate({s: p.s, x0: p.x, x1: p.x + p.L.width, y: p.base, letters: p.font, words: [[p.L, p.x, p.base]], k: scaleOf(st.m)}, {...st, s: p.s, whole}, after);
     for (const p of parts) {
+      lines(p);
       const ink = inked(num(p.s.fontSize, 16, 16) * scaleOf(st.m)), {m, ops} = seated && ink ? this.seat(st.m, p.base, p.ops, p.marks, seated) : {m: st.m, ops: p.ops};
       this.shape(ops, {...st, m, s: p.s, whole, ink});
+      lines(p, true);
     }
   }
   /** Letters at their own size stand on whole pixels, as in a browser, and their lower edge is sharp; so does every dot
@@ -1182,13 +1288,23 @@ export class Frame extends Boxes {
     return {m: [m[0], m[1], m[2], m[3], m[4], m[5] + (on - y) * rest], ops: out};
   }
 
+  /** The file of a picture or video; undefined while it is on its way. */
   fileOf(src) {
-    return fileOf(src, this.publicDir);
+    try {
+      return fileOf(src, this.publicDir);
+    } catch (e) {
+      if (!(e instanceof Waiting)) throw e;
+      this.waits.push(e.ready);
+      return undefined;
+    }
   }
   /** Width and height of a picture file, or null. */
   pixels(src) {
     if (!src) return null;
-    const file = this.fileOf(src), own = imageSize(file);
+    const file = this.fileOf(src);
+    if (!file) return null;
+    if (vector(file)) return fs.existsSync(file) ? drawing(file).size : null;
+    const own = imageSize(file);
     if (own) return own;
     const m = media(file);
     return m && m.w ? [m.w, m.h] : null;
@@ -1196,6 +1312,7 @@ export class Frame extends Boxes {
   /** A picture file inside a box; `spot` says which part of it when it does not fit. */
   picture(src, b, mode, st, spot, at, clear) {
     const size = this.pixels(src), file = this.fileOf(src);
+    if (!file) return;
     if (!size) return this.warn(`No picture at ${String(src).slice(0, 80)}`);
     const [w, h] = size, film = at === undefined ? null : media(file), i = film && film.times ? frameAt(film.times, at) : 0;
     if (Number.isNaN(b.w)) b.w = Number.isNaN(b.h) ? w : (b.h * w) / h;
@@ -1206,13 +1323,24 @@ export class Frame extends Boxes {
     let [px, py] = position(spot || '50% 50%', b.w - w * sx, b.h - h * sy);
     if (spot !== undefined) {
       // in a page a picture lies on whole pixels
-      const k = this.scale, on = (v) => Math.floor(v * k + 0.5) / k, x = on(b.x + px), y = on(b.y + py);
-      [sx, sy] = [(on(b.x + px + w * sx) - x) / w, (on(b.y + py + h * sy) - y) / h];
+      const x = this.dot(b.x + px, 0), y = this.dot(b.y + py, 1);
+      [sx, sy] = [(this.dot(b.x + px + w * sx, 0) - x) / w, (this.dot(b.y + py + h * sy, 1) - y) / h];
       [px, py] = [x - b.x, y - b.y];
     }
     const m = mul(st.m, [sx, 0, 0, sy, b.x + px, b.y + py]);
+    if (vector(file)) {
+      // its lines are drawn anew at every size; its names are its own
+      const {n, moves} = drawing(file), {pass} = st, before = [this.ids, pass.clip];
+      if (moves) this.warn(`${path.basename(file)} moves by itself: that is not drawn`);
+      this.ids = new Map();
+      this.collect([n]);
+      this.clipRect(pass, st.m, b);
+      this.svg({...n, p: {...n.p, x: undefined, y: undefined}}, {...st, m, s: {}, alpha: st.alpha ?? 1, box: {x: 0, y: 0, w, h}, lay: undefined, svg: false, rest: undefined});
+      [this.ids, pass.clip] = before;
+      return;
+    }
     // reduced by whole steps first, so that a small copy of a large picture stays clean
-    const k = Math.max(1, Math.floor(1 / Math.max(1e-6, scaleOf(m)))), key = `${file}*${k}*${film ? `${i}*${clear}` : ''}`;
+    const hard = /^(pixelated|crisp-edges)$/.test(st.s?.imageRendering), k = hard ? 1 : Math.max(1, Math.floor(1 / Math.max(1e-6, scaleOf(m)))), key = `${file}*${k}*${film ? `${i}*${clear}` : ''}`;
     let t = this.files.get(key);
     if (!t) {
       // kept to the end of the frame: it may be asked for again
@@ -1233,7 +1361,7 @@ export class Frame extends Boxes {
     const {pass} = st, back = mul([1 / k, 0, 0, 1 / k, 0, 0], inv(mul([1, 0, 0, 1, -pass.ox, -pass.oy], m)));
     const x0 = Math.max(0, -px / sx), y0 = Math.max(0, -py / sy);
     const edge = rectPath(x0, y0, Math.min(w, (b.w - px) / sx) - x0, Math.min(h, (b.h - py) / sy) - y0);
-    pass.fill(pass.cover(flatten(edge, m, this.a.clear(), TOL)), this.image(pass, t.off, t.W, t.H, back, st.alpha ?? 1), false);
+    pass.fill(pass.cover(flatten(edge, m, this.a.clear(), TOL)), this.image(pass, t.off, t.W, t.H, back, st.alpha ?? 1, hard ? 3 : 2), false);
   }
 
   /** A shape blurred by `sg` pixels of the picture; `box` holds it in its own units. */
@@ -1241,14 +1369,14 @@ export class Frame extends Boxes {
     const pad = 3 * sg + 2, e = mapBox(st.m, box), v = this.view(st.pass);
     const r = [Math.max(v[0] - pad, e[0] - pad), Math.max(v[1] - pad, e[1] - pad), Math.min(v[2] + pad, e[2] + pad), Math.min(v[3] + pad, e[3] + pad)];
     if (!(r[2] > r[0] && r[3] > r[1])) return;
-    if (!(sg > 0)) return this.shape(ops, st);
+    const put = typeof ops === 'function' ? ops : (o) => this.shape(ops, o);
+    if (!(sg > 0)) return put(st);
     const f = this.reduce(sg);
-    this.offscreen(st, r, f, st.alpha, (o) => this.shape(ops, {...o, ink: false}), (t, W, H) => this.blur(t, sg * f, sg * f, W, H));
+    this.offscreen(st, r, f, st.alpha, (o) => put({...o, ink: false}), (t, W, H) => this.blur(t, sg * f, sg * f, W, H));
   }
 
   missing(L) {
-    if (L.missing) this.warn(`No letter ${L.missing} in the film's fonts: import one that has it from @fontsource`);
+    if (L.missing) this.warn(`No letter ${L.missing} in the fonts of the film and of this computer: load one that has it`);
     if (L.colour) this.warn(`${L.colour} has colours in a browser: it is drawn as a plain sign`);
-    if (L.unread) this.warn(`The font ${L.unread} of Windows is not used here: import it from @fontsource`);
   }
 }

@@ -3,6 +3,7 @@ import {spawn} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileOf, media} from './media.mjs';
+import {arrive} from './remote.mjs';
 
 export const RATE = 48000;
 const run = (args) => new Promise((resolve, reject) => {
@@ -42,10 +43,12 @@ const tempo = (k) => {
   return Math.abs(k - 1) < 1e-6 ? [] : new Array(n).fill(`atempo=${(k ** (1 / n)).toFixed(8)}`);
 };
 
-/** Mixes the pieces into `file` (WAV, two channels). Returns the names of the files that were heard, or null for silence. */
-export async function mix(list, {frames, fps, publicDir, dir, file}) {
+/** Mixes the pieces into `file` (WAV, two channels). Returns the names of the files that were heard, or null for silence, which is only
+ *  written with `always`. */
+export async function mix(list, {frames, fps, publicDir, dir, file, always}) {
   const sources = new Map(), total = Math.round((frames / fps) * RATE);
   for (const p of list) {
+    await arrive(p.src);
     const at = fileOf(p.src, publicDir), m = media(at);
     if (!m) throw new Error(`There is no sound at ${at}`);
     if (!m.sound) continue;
@@ -55,7 +58,7 @@ export async function mix(list, {frames, fps, publicDir, dir, file}) {
     s.b = Math.max(s.b, end);
     s.list.push(p);
   }
-  if (!sources.size) return null;
+  if (!sources.size && !always) return null;
   const all = [...sources.values()];
   let next = 0;
   // each file is read once for all its pieces, at the speed and pitch at which it plays

@@ -2,9 +2,10 @@
 //! cores, answers on stdout and hands video frames to FFmpeg. Messages both ways: [u32 length][JSON][bytes].
 //! One file, no crates; native/build.mjs compiles it.
 //!
-//! open    start an encoder: file, w, h, fps, quality
-//! frame   draw a picture; `sink` is "video" (to the encoder) or "rgb" (returned); `sub`/`subs` average sub-frames
-//! close   finish the file; the encoder ends on its own, and the next one may be opened at once
+//! open    start encoder number `to`: file, w, h, pix (a pixel format of FFmpeg), matrix, args (all that FFmpeg is called with)
+//! frame   draw a picture; `sink` is "video" (to encoder `to`), or says how it is returned: "png" (its rows), "jpeg" or a pixel
+//!         format; `sub`/`subs` average sub-frames
+//! close   finish the file of encoder `to`; it ends on its own, and the next one may be opened at once
 //! settle  wait until all files are finished; a file has its name only then, before it ends in .part
 //! status  nothing but the answer
 //!
@@ -170,20 +171,84 @@ fn coverage(segs: &[[i16; 5]], area: f32, evenodd: bool, out: &mut [f32; N]) {
     if evenodd {
         for v in out.iter_mut() { let a = v.abs(); let a = a - 2. * (a * 0.5).floor(); *v = if a > 1. { 2. - a } else { a }; }
     } else {
-        for v in out.iter_mut() { *v = v.abs().min(1.); }
+        let mut twice = false;
+        for v in out.iter_mut() { *v = v.abs(); twice |= *v > 1.002; }
+        if twice { union(segs, area, out); } else { for v in out.iter_mut() { *v = v.min(1.); } }
     }
 }
 
-fn texel(pool: Mem, off: usize, w: i32, h: i32, mut x: i32, mut y: i32, repeat: bool) -> P4 {
-    if repeat { x = x.rem_euclid(w); y = y.rem_euclid(h); } else if x < 0 || y < 0 || x >= w || y >= h { return [0.; 4]; }
+/// Lines per pixel on which shapes that lie over each other are looked at.
+const FINE: usize = 16;
+struct Lines { n: [u8; TH * FINE], at: [[(f32, i32); 48]; TH * FINE] }
+thread_local!(static LINES: std::cell::RefCell<Box<Lines>> = std::cell::RefCell::new(Box::new(Lines { n: [0; TH * FINE], at: [[(0., 0); 48]; TH * FINE] })));
+/// Where parts of one shape lie over each other their areas may not simply be added: what is covered twice counts once. `out` holds the
+/// sums; they stay where they are right, because they are exact.
+fn union(segs: &[[i16; 5]], area: f32, out: &mut [f32; N]) {
+    LINES.with(|l| {
+        let l = &mut *l.borrow_mut();
+        l.n.fill(0);
+        let mut left = [area as i32; TH * FINE];
+        for s in segs {
+            if s[1] != s[3] {
+                let (x0, y0, y1) = (s[0] as f32 * EDGE, s[1] as f32 * EDGE, s[3] as f32 * EDGE);
+                let (slope, dir) = ((s[2] as i32 - s[0] as i32) as f32 * EDGE / (y1 - y0), if y1 > y0 { -1 } else { 1 });
+                let line = |y: f32| (y * FINE as f32 - 0.5).ceil().clamp(0., (TH * FINE) as f32) as usize;
+                for i in line(y0.min(y1))..line(y0.max(y1)) {
+                    let k = l.n[i] as usize;
+                    if k == 48 { for v in out.iter_mut() { *v = v.min(1.); } return; }
+                    let x = x0 + ((i as f32 + 0.5) / FINE as f32 - y0) * slope;
+                    let mut j = k;
+                    while j > 0 && l.at[i][j - 1].0 > x { l.at[i][j] = l.at[i][j - 1]; j -= 1; }
+                    l.at[i][j] = (x, dir);
+                    l.n[i] += 1;
+                }
+            }
+            if s[4] != 0 {
+                let y = (s[4] as i32).abs() as f32 * EDGE - 1.;
+                for (i, v) in left.iter_mut().enumerate() { if (i as f32 + 0.5) / FINE as f32 > y { *v += if s[4] > 0 { 1 } else { -1 }; } }
+            }
+        }
+        for py in 0..TH {
+            let mut row = [0f32; TW];
+            for i in py * FINE..(py + 1) * FINE {
+                let (mut w, mut from) = (left[i], 0f32);
+                let mut fill = |a: f32, b: f32| {
+                    let (a, b) = (a.clamp(0., TW as f32), b.clamp(0., TW as f32));
+                    if b <= a { return; }
+                    let (p, q) = (a as usize, (b as usize).min(TW - 1));
+                    if p == q { row[p] += b - a; return; }
+                    row[p] += (p + 1) as f32 - a;
+                    for v in &mut row[p + 1..q] { *v += 1.; }
+                    row[q] += b - q as f32;
+                };
+                for &(x, dir) in &l.at[i][..l.n[i] as usize] {
+                    if w == 0 { from = x; }
+                    w += dir;
+                    if w == 0 { fill(from, x); }
+                }
+                if w != 0 { fill(from, TW as f32); }
+            }
+            for (v, r) in out[py * TW..(py + 1) * TW].iter_mut().zip(row) {
+                let r = r / FINE as f32;
+                *v = v.min(1.);
+                if (*v - r).abs() > 0.04 { *v = r; }
+            }
+        }
+    });
+}
+
+/// `beyond`: what lies outside of a picture, 0 nothing, 1 the picture again, 2 its edge; 3 is 2 with square pixels.
+fn texel(pool: Mem, off: usize, w: i32, h: i32, mut x: i32, mut y: i32, beyond: i32) -> P4 {
+    if beyond == 1 { x = x.rem_euclid(w); y = y.rem_euclid(h); } else if beyond > 1 { x = x.clamp(0, w - 1); y = y.clamp(0, h - 1); } else if x < 0 || y < 0 || x >= w || y >= h { return [0.; 4]; }
     pool.get(off + (y * w + x) as usize)
 }
-fn bilinear(pool: Mem, off: usize, w: i32, h: i32, u: f32, v: f32, repeat: bool) -> P4 {
+fn bilinear(pool: Mem, off: usize, w: i32, h: i32, u: f32, v: f32, beyond: i32) -> P4 {
+    if beyond == 3 { return texel(pool, off, w, h, u.floor() as i32, v.floor() as i32, beyond); }
     let (u, v) = (u - 0.5, v - 0.5);
     let (fu, fv) = (u.floor(), v.floor());
     let (a, b, x, y) = (u - fu, v - fv, fu as i32, fv as i32);
-    if a < 1e-3 && b < 1e-3 { return texel(pool, off, w, h, x, y, repeat); }
-    let t = |i, j| texel(pool, off, w, h, x + i, y + j, repeat);
+    if a < 1e-3 && b < 1e-3 { return texel(pool, off, w, h, x, y, beyond); }
+    let t = |i, j| texel(pool, off, w, h, x + i, y + j, beyond);
     add(mul(add(mul(t(0, 0), 1. - a), mul(t(1, 0), a)), 1. - b), mul(add(mul(t(0, 1), 1. - a), mul(t(1, 1), a)), b))
 }
 
@@ -191,7 +256,7 @@ fn bilinear(pool: Mem, off: usize, w: i32, h: i32, u: f32, v: f32, repeat: bool)
 fn paint_at(kind: i32, p: &[f32; 16], x: f32, y: f32, luts: Bytes, pool: Mem) -> P4 {
     if kind == 3 {
         let q = |i: usize| p[i].to_bits() as i32;
-        return mul(bilinear(pool, q(12) as usize, q(13), q(14), p[5] * x + p[6] * y + p[7], p[8] * x + p[9] * y + p[10], q(11) != 0), p[4]);
+        return mul(bilinear(pool, q(12) as usize, q(13), q(14), p[5] * x + p[6] * y + p[7], p[8] * x + p[9] * y + p[10], q(11)), p[4]);
     }
     let mut t = p[5] * x + p[6] * y + p[7];
     if kind == 2 {
@@ -524,7 +589,7 @@ impl Reels {
             Some((_, k)) => self.all.remove(k),
             None => {
                 self.all.retain(|v| v.used + 100 > now);
-                if self.all.len() >= 8 { self.all.remove(0); }
+                if self.all.len() >= 32 { self.all.remove(0); }
                 let mut v = Reel::open(key, a, w * h * if clear { 4 } else { 3 })?;
                 v.last = v.full.recv().map_err(|_| format!("{} could not be read", a[1].text()))?;
                 v.at = i;
@@ -640,7 +705,7 @@ impl Renderer {
                 self.each(pool, u(1), w, h, &|x, y| {
                     let mut c = pool.get(src + y * w + x);
                     for i in -r..=r {
-                        let q = texel(pool, src, iw, ih, x as i32 + if vertical { 0 } else { i }, y as i32 + if vertical { i } else { 0 }, false);
+                        let q = texel(pool, src, iw, ih, x as i32 + if vertical { 0 } else { i }, y as i32 + if vertical { i } else { 0 }, 0);
                         for j in 0..4 { c[j] = if grow { c[j].max(q[j]) } else { c[j].min(q[j]) }; }
                     }
                     c
@@ -657,12 +722,13 @@ impl Renderer {
             }
             "grow" => {
                 let (src, sw, sh, kx, ky) = (u(0), u(2) as i32, u(3) as i32, f(4), f(5));
-                self.each(pool, u(1), w, h, &|x, y| bilinear(pool, src, sw, sh, (x as f32 + 0.5) / kx, (y as f32 + 0.5) / ky, false));
+                self.each(pool, u(1), w, h, &|x, y| bilinear(pool, src, sw, sh, (x as f32 + 0.5) / kx, (y as f32 + 0.5) / ky, 0));
             }
             "load" => {
                 let file = a[1].text().to_string();
                 if !self.files.contains_key(&file) {
                     let o = Command::new("ffmpeg").args(["-nostdin", "-v", "error", "-i", &file, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).output().map_err(|e| e.to_string())?;
+                    if !o.status.success() || o.stdout.is_empty() { return Err(format!("{file} cannot be read as a picture: {}", String::from_utf8_lossy(&o.stderr).trim().lines().last().unwrap_or(""))); }
                     if o.stdout.len() != w * h * 4 { return Err(format!("{file} is not {w}x{h}")); }
                     if self.files.values().map(|v| v.len() * 16).sum::<usize>() > 1 << 29 { self.files.clear(); }
                     self.files.insert(file.clone(), o.stdout.chunks_exact(4).map(|c| { let a = c[3] as f32 / 255.; [c[0] as f32 / 255. * a, c[1] as f32 / 255. * a, c[2] as f32 / 255. * a, a] }).collect());
@@ -689,7 +755,7 @@ impl Renderer {
             }
             "offset" => {
                 let (src, dx, dy) = (u(0), f(2), f(3));
-                self.each(pool, u(1), w, h, &|x, y| bilinear(pool, src, iw, ih, x as f32 + 0.5 - dx, y as f32 + 0.5 - dy, false));
+                self.each(pool, u(1), w, h, &|x, y| bilinear(pool, src, iw, ih, x as f32 + 0.5 - dx, y as f32 + 0.5 - dy, 0));
             }
             "flood" => { let c = [f(1), f(2), f(3), f(4)]; self.each(pool, u(0), w, h, &|_, _| c); }
             "displace" => {
@@ -698,7 +764,7 @@ impl Renderer {
                     let m = pool.get(map + y * w + x);
                     let i = if m[3] > 0. { 1. / m[3] } else { 0. };
                     let v = [m[0] * i, m[1] * i, m[2] * i, m[3]];
-                    bilinear(pool, src, iw, ih, x as f32 + 0.5 + sx * (v[cx] - 0.5), y as f32 + 0.5 + sy * (v[cy] - 0.5), false)
+                    bilinear(pool, src, iw, ih, x as f32 + 0.5 + sx * (v[cx] - 0.5), y as f32 + 0.5 + sy * (v[cy] - 0.5), 0)
                 });
             }
             "turbulence" => {
@@ -765,55 +831,251 @@ impl Renderer {
         Ok((m.get("sub").us() == subs - 1).then(|| Mem(self.acc.as_mut_ptr())))
     }
 
-    fn nv12(&self, img: Mem, w: usize, h: usize, out: &mut [u8]) {
+    /// Writes a picture as `f` wants it. Colours are handed over without their share of transparency, as files store them.
+    /// `dither` 1 hides the steps between neighbouring shades and leaves every exact shade alone; 0 rounds.
+    fn pack(&self, img: Mem, w: usize, h: usize, f: &Shape, dither: f32, out: &mut [u8]) {
         let o = Bytes(out.as_mut_ptr());
-        self.crew.run(h.div_ceil(8), &|k| {
-            let o = o;
-            for y in k * 8..(k * 8 + 8).min(h) {
-                let (row, to) = (img.row(y * w, w), unsafe { std::slice::from_raw_parts_mut(o.0.add(y * w), w) });
-                for (x, (t, c)) in to.iter_mut().zip(row.chunks_exact(4)).enumerate() {
-                    *t = (16. + 219. * (0.2126 * sat(c[0]) + 0.7152 * sat(c[1]) + 0.0722 * sat(c[2])) + grain(x, y)) as i32 as u8;
+        if let Some(order) = f.rgb {
+            let n = if f.alpha { 4 } else { 3 };
+            self.crew.run(h.div_ceil(8), &|k| {
+                let o = o;
+                for y in k * 8..(k * 8 + 8).min(h) {
+                    let to = unsafe { std::slice::from_raw_parts_mut(o.0.add(y * w * n), w * n) };
+                    for (x, (t, c)) in to.chunks_exact_mut(n).zip(img.row(y * w, w).chunks_exact(4)).enumerate() {
+                        let (d, a) = (0.5 + (grain(x, y) - 0.5) * 0.98 * dither, if f.alpha && c[3] < 1. { if c[3] > 0. { 1. / c[3] } else { 0. } } else { 1. });
+                        for i in 0..3 { t[order[i]] = (sat(c[i] * a) * 255. + d) as u8; }
+                        if f.alpha { t[3] = (sat(c[3]) * 255. + 0.5) as u8; }
+                    }
                 }
-                if y % 2 == 1 { continue; }
-                let uv = unsafe { std::slice::from_raw_parts_mut(o.0.add(w * h + y / 2 * w), w) };
-                for x in (0..w).step_by(2) {
-                    let mut s = [0f32; 3];
-                    for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] { let q = img.get((y + j).min(h - 1) * w + (x + i).min(w - 1)); for c in 0..3 { s[c] += sat(q[c]) * 0.25; } }
-                    let (l, d) = (0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2], grain(x / 2, y / 2));
-                    uv[x] = (128. + 224. * (s[2] - l) / 1.8556 + d) as i32 as u8;
-                    uv[x + 1] = (128. + 224. * (s[0] - l) / 1.5748 + d) as i32 as u8;
+            });
+            return;
+        }
+        if f.alpha { self.planes::<true>(img, w, h, f, dither, o) } else { self.planes::<false>(img, w, h, f, dither, o) }
+    }
+    /// Y, U, V and A planes. Chroma lies where video standards put it: on the left one of two pixels, halfway between two rows,
+    /// weighted by nearness; in a JPEG in the middle of four.
+    fn planes<const ALPHA: bool>(&self, img: Mem, w: usize, h: usize, f: &Shape, dither: f32, o: Bytes) {
+        let (cw, ch, size, unit) = (w.div_ceil(f.sx), h.div_ceil(f.sy), if f.deep { 2 } else { 1 }, if f.deep { 4f32 } else { 1. });
+        let ([kr, kg, kb], (low, high, mid, span)) = (f.k, if f.full { (0., 255., 128., 255.) } else { (16f32, 219f32, 128f32, 224f32) });
+        let write = |plane: usize, x0: usize, line: &[f32], y: usize, d: f32| {
+            let o = o;
+            let at = unsafe { o.0.add((plane + x0) * size) };
+            if f.deep {
+                let to = unsafe { std::slice::from_raw_parts_mut(at as *mut u16, line.len()) };
+                for (x, (t, v)) in to.iter_mut().zip(line).enumerate() { *t = (v * unit + 0.5 + (grain(x, y) - 0.5) * d).clamp(0., 1023.) as u16; }
+            } else {
+                let to = unsafe { std::slice::from_raw_parts_mut(at, line.len()) };
+                for (x, (t, v)) in to.iter_mut().zip(line).enumerate() { *t = (v + 0.5 + (grain(x, y) - 0.5) * d).clamp(0., 255.) as u8; }
+            }
+        };
+        let d = 0.98 * dither;
+        self.crew.run(h.div_ceil(8), &|k| {
+            let (top, end) = (k * 8, (k * 8 + 8).min(h));
+            let near = if f.sy == 2 && !f.full { 1 } else { 0 };
+            let (lo, hi) = (top.saturating_sub(near), (end + near).min(h));
+            let (mut luma, mut clear, mut line) = (vec![0f32; w], vec![0f32; if ALPHA { w } else { 0 }], vec![0f32; cw]);
+            // every row at the width of the chroma: red, green, blue, alpha one after the other
+            let mut half = vec![0f32; (hi - lo) * 4 * cw];
+            for y in lo..hi {
+                let row = img.row(y * w, w);
+                if y >= top && y < end {
+                    for (x, (l, c)) in luma.iter_mut().zip(row.chunks_exact(4)).enumerate() {
+                        let a = if ALPHA { clear[x] = sat(c[3]); if c[3] > 0. { 1. / sat(c[3]) } else { 0. } } else { 1. };
+                        *l = low + high * (kr * sat(c[0] * a) + kg * sat(c[1] * a) + kb * sat(c[2] * a));
+                    }
+                    write(y * w, 0, &luma, y, d);
+                    if ALPHA { for v in clear.iter_mut() { *v *= if f.deep { 255.75 } else { 255. }; } write(w * h + 2 * cw * ch, y * w, &clear, y, 0.); }
+                }
+                let to = &mut half[(y - lo) * 4 * cw..(y - lo + 1) * 4 * cw];
+                let (r, rest) = to.split_at_mut(cw);
+                let (g, rest) = rest.split_at_mut(cw);
+                let (b, a) = rest.split_at_mut(cw);
+                let mut set = |x: usize, p: P4| { r[x] = p[0]; g[x] = p[1]; b[x] = p[2]; a[x] = p[3]; };
+                let px = |x: usize| -> P4 { let i = 4 * x; [sat(row[i]), sat(row[i + 1]), sat(row[i + 2]), sat(row[i + 3])] };
+                if f.sx == 1 { for x in 0..w { set(x, px(x)); } }
+                else if f.full { for x in 0..cw { set(x, mul(add(px(2 * x), px((2 * x + 1).min(w - 1))), 0.5)); } }
+                else { for x in 0..cw { set(x, add(mul(px(2 * x), 0.5), mul(add(px((2 * x).saturating_sub(1)), px((2 * x + 1).min(w - 1))), 0.25))); } }
+            }
+            let (cu, cv) = (span / (2. - 2. * kb), span / (2. - 2. * kr));
+            let mut sum = vec![0f32; 4 * cw];
+            for j in top / f.sy..end.div_ceil(f.sy) {
+                let at = |y: usize| { let y = y.clamp(lo, hi - 1) - lo; &half[y * 4 * cw..(y + 1) * 4 * cw] };
+                if f.sy == 1 { sum.copy_from_slice(at(j)); }
+                else if f.full { for ((s, a), b) in sum.iter_mut().zip(at(2 * j)).zip(at(2 * j + 1)) { *s = 0.5 * (a + b); } }
+                else {
+                    let (a, b, c, e) = (at((2 * j).saturating_sub(1)), at(2 * j), at(2 * j + 1), at(2 * j + 2));
+                    for (i, s) in sum.iter_mut().enumerate() { *s = 0.125 * (a[i] + e[i]) + 0.375 * (b[i] + c[i]); }
+                }
+                for (plane, pick, scale) in [(w * h, 2, cu), (w * h + cw * ch, 0, cv)] {
+                    let (r, g, b, a) = (&sum[..cw], &sum[cw..2 * cw], &sum[2 * cw..3 * cw], &sum[3 * cw..]);
+                    let own = if pick == 2 { b } else { r };
+                    for x in 0..cw {
+                        let v = (own[x] - (kr * r[x] + kg * g[x] + kb * b[x])) * scale;
+                        line[x] = mid + if ALPHA { if a[x] > 0. { v / a[x] } else { 0. } } else { v };
+                    }
+                    write(plane, j * cw, &line, j, d);
                 }
             }
         });
     }
-    fn rgb(&self, img: Mem, w: usize, h: usize, dither: f32) -> Vec<u8> {
-        let mut out = vec![0u8; w * h * 3];
-        for y in 0..h { for x in 0..w {
-            let (c, d) = (img.get(y * w + x), 0.5 + (grain(x, y) - 0.5) * dither);
-            for i in 0..3 { out[3 * (y * w + x) + i] = (sat(c[i]) * 255. + d) as u8; }
-        } }
+}
+
+/// The pixel formats of FFmpeg that frames are handed over in: rgb24, rgba, bgra, and yuv(a|j)420p, 422p, 444p with 8 or 10 bits.
+struct Shape { rgb: Option<[usize; 3]>, sx: usize, sy: usize, deep: bool, alpha: bool, full: bool, k: [f32; 3] }
+impl Shape {
+    fn of(name: &str, matrix: &str) -> Result<Shape, String> {
+        let k = match matrix { "bt601" => [0.299, 0.587, 0.114], "bt2020" => [0.2627, 0.678, 0.0593], _ => [0.2126, 0.7152, 0.0722] };
+        let plain = Shape { rgb: None, sx: 1, sy: 1, deep: name.ends_with("10le"), alpha: name.starts_with("yuva"), full: name.starts_with("yuvj"), k };
+        match name {
+            "rgb24" => return Ok(Shape { rgb: Some([0, 1, 2]), ..plain }),
+            "rgba" => return Ok(Shape { rgb: Some([0, 1, 2]), alpha: true, ..plain }),
+            "bgra" => return Ok(Shape { rgb: Some([2, 1, 0]), alpha: true, ..plain }),
+            _ => {}
+        }
+        match name.trim_start_matches("yuv").trim_start_matches(['a', 'j']).trim_end_matches("10le") {
+            "420p" => Ok(Shape { sx: 2, sy: 2, ..plain }),
+            "422p" => Ok(Shape { sx: 2, ..plain }),
+            "444p" => Ok(plain),
+            _ => Err(format!("Unknown pixel format {name}")),
+        }
+    }
+    fn bytes(&self, w: usize, h: usize) -> usize {
+        if self.rgb.is_some() { return w * h * if self.alpha { 4 } else { 3 }; }
+        (w * h * if self.alpha { 2 } else { 1 } + 2 * w.div_ceil(self.sx) * h.div_ceil(self.sy)) * if self.deep { 2 } else { 1 }
+    }
+}
+
+/* -------------------------------------------------------------------------------------------------------------- images */
+
+impl Renderer {
+    /// The rows of a PNG before they are packed: every row stores the difference to its neighbours that comes out smallest.
+    /// Returns them with the number of bytes per pixel: 3 when nothing is transparent.
+    fn png(&self, img: Mem, w: usize, h: usize, dither: f32) -> (Vec<u8>, usize) {
+        let mut px = vec![0u8; w * h * 4];
+        self.pack(img, w, h, &Shape::of("rgba", "").unwrap(), dither, &mut px);
+        let n = if px.chunks_exact(4).all(|p| p[3] == 255) { 3 } else { 4 };
+        if n == 3 { for i in 1..w * h { px.copy_within(4 * i..4 * i + 3, 3 * i); } px.truncate(3 * w * h); }
+        let mut out = vec![0u8; (w * n + 1) * h];
+        let (o, len) = (Bytes(out.as_mut_ptr()), w * n);
+        self.crew.run(h.div_ceil(16), &|k| {
+            let o = o;
+            let zero = vec![0u8; len];
+            let mut tries = vec![vec![0u8; len]; 4];
+            for y in k * 16..(k * 16 + 16).min(h) {
+                let (row, up) = (&px[y * len..(y + 1) * len], if y > 0 { &px[(y - 1) * len..y * len] } else { &zero[..] });
+                tries[0].copy_from_slice(row);
+                for i in 0..len {
+                    let (a, b, c) = (if i >= n { row[i - n] } else { 0 }, up[i], if i >= n { up[i - n] } else { 0 });
+                    tries[1][i] = row[i].wrapping_sub(a);
+                    tries[2][i] = row[i].wrapping_sub(b);
+                    let (pa, pb, pc) = ((b as i32 - c as i32).abs(), (a as i32 - c as i32).abs(), (a as i32 + b as i32 - 2 * c as i32).abs());
+                    tries[3][i] = row[i].wrapping_sub(if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c });
+                }
+                let best = (0..4).min_by_key(|&t| tries[t].iter().map(|&v| (v as i8).unsigned_abs() as usize).sum::<usize>()).unwrap();
+                let to = unsafe { std::slice::from_raw_parts_mut(o.0.add(y * (len + 1)), len + 1) };
+                to[0] = [0, 1, 2, 4][best];
+                to[1..].copy_from_slice(&tries[best]);
+            }
+        });
+        (out, n)
+    }
+    /// A baseline JPEG with the tables that `quality` has meant since the first JPEG library; the colours are stored at half the
+    /// size both ways, as browsers do. Every row of blocks stands on its own, so that all cores can work.
+    fn jpeg(&self, img: Mem, w: usize, h: usize, quality: f64) -> Vec<u8> {
+        const ZIG: [usize; 64] = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63];
+        const LUMA: [i32; 64] = [16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99];
+        const TINT: [i32; 64] = [17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99];
+        // how many codes there are of each length, and what they stand for: run of zeros and size, in the order of the standard
+        const LENGTHS: [[u8; 16]; 4] = [[0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0], [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125], [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0], [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119]];
+        const FRONT: [&[u8]; 2] = [&[1, 2, 3, 0, 4, 0x11, 5, 0x12, 0x21, 0x31, 0x41, 6, 0x13, 0x51, 0x61, 7, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 8, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 9, 10],
+            &[0, 1, 2, 3, 0x11, 4, 5, 0x21, 0x31, 6, 0x12, 0x41, 0x51, 7, 0x61, 0x71, 0x13, 0x22, 0x32, 0x81, 8, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 9, 0x23, 0x33, 0x52, 0xf0, 0x15, 0x62, 0x72, 0xd1, 10, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1]];
+        let signs = |t: usize| -> Vec<u8> {
+            if t % 2 == 0 { return (0..12).collect(); }
+            let mut v = FRONT[t / 2].to_vec();
+            for run in 0..16u8 { for size in 1..11u8 { let s = run << 4 | size; if !v.contains(&s) { v.push(s); } } }
+            v
+        };
+        let codes: Vec<[(u32, u32); 256]> = (0..4).map(|t| {
+            let (mut out, list, mut code, mut i) = ([(0, 0); 256], signs(t), 0u32, 0);
+            for (l, &n) in LENGTHS[t].iter().enumerate() { for _ in 0..n { out[list[i] as usize] = (code, l as u32 + 1); code += 1; i += 1; } code <<= 1; }
+            out
+        }).collect();
+        let q = quality.clamp(1., 100.) as i32;
+        let share = if q < 50 { 5000 / q } else { 200 - 2 * q };
+        let tables = [LUMA, TINT].map(|t| t.map(|v| ((v * share + 50) / 100).clamp(1, 255)));
+        let shape = Shape::of("yuvj420p", "bt601").unwrap();
+        let mut px = vec![0u8; shape.bytes(w, h)];
+        self.pack(img, w, h, &shape, 0., &mut px);
+        let (cw, ch, wide, rows) = (w.div_ceil(2), h.div_ceil(2), w.div_ceil(16), h.div_ceil(16));
+        let mut wave = [[0f32; 8]; 8];
+        for (u, r) in wave.iter_mut().enumerate() { for (x, v) in r.iter_mut().enumerate() { *v = ((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI / 16.).cos() * if u == 0 { 0.125f32.sqrt() } else { 0.5 }; } }
+        let made: Vec<Mutex<Vec<u8>>> = (0..rows).map(|_| Mutex::new(Vec::new())).collect();
+        self.crew.run(rows, &|my| {
+            let (mut out, mut hold, mut bits, mut before) = (Vec::with_capacity(wide * 64), 0u64, 0u32, [0i32; 3]);
+            let mut put = |v: u32, n: u32, out: &mut Vec<u8>| {
+                hold = hold << n | v as u64;
+                bits += n;
+                while bits >= 8 { bits -= 8; let b = (hold >> bits) as u8; out.push(b); if b == 255 { out.push(0); } }
+            };
+            for mx in 0..wide { for b in 0..6 {
+                let c = [0, 0, 0, 0, 1, 2][b];
+                let (plane, pw, ph, bx, by) = match c { 0 => (0, w, h, 2 * mx + b % 2, 2 * my + b / 2), 1 => (w * h, cw, ch, mx, my), _ => (w * h + cw * ch, cw, ch, mx, my) };
+                let (mut a, mut t) = ([[0f32; 8]; 8], [[0f32; 8]; 8]);
+                for y in 0..8 {
+                    let row = plane + (8 * by + y).min(ph - 1) * pw;
+                    let line: [f32; 8] = std::array::from_fn(|x| px[row + (8 * bx + x).min(pw - 1)] as f32 - 128.);
+                    for u in 0..8 { t[y][u] = (0..8).map(|x| line[x] * wave[u][x]).sum(); }
+                }
+                for v in 0..8 { for u in 0..8 { a[v][u] = (0..8).map(|y| t[y][u] * wave[v][y]).sum(); } }
+                let table = &tables[(c > 0) as usize];
+                let z: [i32; 64] = std::array::from_fn(|i| (a[ZIG[i] / 8][ZIG[i] % 8] / table[ZIG[i]] as f32).round() as i32);
+                let (dc, ac) = (&codes[2 * (c > 0) as usize], &codes[2 * (c > 0) as usize + 1]);
+                let mut value = |run: usize, v: i32, book: &[(u32, u32); 256], out: &mut Vec<u8>| {
+                    let n = 32 - v.unsigned_abs().leading_zeros();
+                    let (code, len) = book[run << 4 | n as usize];
+                    put(code, len, out);
+                    if n > 0 { put((if v < 0 { v - 1 } else { v }) as u32 & ((1 << n) - 1), n, out); }
+                };
+                value(0, z[0] - before[c], dc, &mut out);
+                before[c] = z[0];
+                let last = (1..64).rev().find(|&i| z[i] != 0).unwrap_or(0);
+                let mut run = 0;
+                for &v in &z[1..=last] {
+                    if v == 0 { run += 1; continue; }
+                    while run > 15 { value(15, 0, ac, &mut out); run -= 16; }
+                    value(run, v, ac, &mut out);
+                    run = 0;
+                }
+                if last < 63 { value(0, 0, ac, &mut out); }
+            } }
+            put(127, 7, &mut out); // the last byte is filled up with ones
+            *made[my].lock().unwrap() = out;
+        });
+        let mut out = vec![0xff, 0xd8, 0xff, 0xe0, 0, 16, b'J', b'F', b'I', b'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0];
+        for (i, t) in tables.iter().enumerate() { out.extend([0xff, 0xdb, 0, 67, i as u8]); out.extend(ZIG.map(|z| t[z] as u8)); }
+        out.extend([0xff, 0xc0, 0, 17, 8, (h >> 8) as u8, h as u8, (w >> 8) as u8, w as u8, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        for t in 0..4 { let v = signs(t); out.extend([0xff, 0xc4, 0, 19 + v.len() as u8, [0, 0x10, 1, 0x11][t]]); out.extend(LENGTHS[t]); out.extend(v); }
+        out.extend([0xff, 0xdd, 0, 4, (wide >> 8) as u8, wide as u8, 0xff, 0xda, 0, 12, 3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0]);
+        for (i, m) in made.iter().enumerate() { if i > 0 { out.extend([0xff, 0xd0 + ((i - 1) % 8) as u8]); } out.append(&mut m.lock().unwrap()); }
+        out.extend([0xff, 0xd9]);
         out
     }
 }
 
 /* ------------------------------------------------------------------------------------------------------------- encoder */
 
-/// FFmpeg behind a short queue, so that drawing and encoding overlap. A file has its name only when it is whole.
-struct Encoder { to: mpsc::Sender<Option<Vec<u8>>>, free: mpsc::Receiver<Vec<u8>>, end: JoinHandle<Result<(), String>>, lost: Arc<AtomicUsize> }
+/// FFmpeg behind a short queue, so that drawing and encoding overlap. A file, or a folder of pictures, has its name only when it
+/// is whole: FFmpeg writes to the same name with .part.
+struct Encoder { to: mpsc::Sender<Option<Vec<u8>>>, free: mpsc::Receiver<Vec<u8>>, end: JoinHandle<Result<(), String>>, lost: Arc<AtomicUsize>, shape: Shape }
 impl Encoder {
     fn open(m: &J) -> Result<Encoder, String> {
-        let (file, w, h) = (m.get("file").text().to_string(), m.get("w").us(), m.get("h").us());
+        let (file, shape) = (m.get("file").text().to_string(), Shape::of(m.get("pix").text(), m.get("matrix").text())?);
         let (part, log) = (format!("{file}.part"), format!("{file}.log"));
-        let (fps, quality) = (m.get("fps").num(), format!("{}", m.get("quality").or(17.)));
-        let tags = ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"];
-        let mut p: Child = Command::new("ffmpeg")
-            .args(["-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "nv12", "-s", &format!("{w}x{h}"), "-r", &format!("{fps}")]).args(tags)
-            .args(["-i", "-", "-c:v", "libx264", "-preset", "medium", "-tune", "animation", "-crf", &quality, "-g", &format!("{}", (fps * 4.) as i64)]).args(tags)
-            .args(["-pix_fmt", "yuv420p", "-video_track_timescale", "90000", "-movflags", "+faststart", "-f", "mp4", &part])
-            .stdin(Stdio::piped()).stderr(File::create(&log).map_err(|e| e.to_string())?).spawn().map_err(|e| format!("FFmpeg is needed on the PATH ({e})"))?;
+        let mut p: Child = Command::new("ffmpeg").args(m.get("args").list().iter().map(|a| a.text()))
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(File::create(&log).map_err(|e| e.to_string())?).spawn().map_err(|e| format!("FFmpeg is needed on the PATH ({e})"))?;
         full_speed(p.id());
         let ((to, full), (back, free)) = (mpsc::channel::<Option<Vec<u8>>>(), mpsc::channel());
-        for _ in 0..5 { back.send(vec![0u8; w * h * 3 / 2]).unwrap(); }
+        for _ in 0..5 { back.send(vec![0u8; shape.bytes(m.get("w").us(), m.get("h").us())]).unwrap(); }
         let lost = Arc::new(AtomicUsize::new(0));
         let gone = lost.clone();
         let end = thread::spawn(move || {
@@ -824,10 +1086,13 @@ impl Encoder {
             let ok = p.wait().map(|s| s.success()).unwrap_or(false) && !bad;
             let text = fs::read_to_string(&log).unwrap_or_default();
             let _ = fs::remove_file(&log);
-            if gone.load(SeqCst) != 0 || !ok { let _ = fs::remove_file(&part); return if ok || gone.load(SeqCst) != 0 { Ok(()) } else { Err(format!("FFmpeg failed: {}", text.trim())) }; }
+            if gone.load(SeqCst) != 0 || !ok {
+                let _ = if Path::new(&part).is_dir() { fs::remove_dir_all(&part) } else { fs::remove_file(&part) };
+                return if ok || gone.load(SeqCst) != 0 { Ok(()) } else { Err(format!("FFmpeg failed: {}", text.trim())) };
+            }
             fs::rename(&part, &file).map_err(|e| e.to_string())
         });
-        Ok(Encoder { to, free, end, lost })
+        Ok(Encoder { to, free, end, lost, shape })
     }
 }
 
@@ -874,7 +1139,7 @@ fn main() {
     let cores = std::env::var("CPU_RENDERER_CORES").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| thread::available_parallelism().map_or(4, |n| n.get()));
     let mut r = Renderer { crew: Crew::new(cores), pool: Vec::new(), acc: Vec::new(), files: HashMap::new(), reels: Reels::default(), count: 0, times: std::env::var("CPU_RENDERER_TIMES").ok().map(|_| HashMap::new()) };
     let (mut src, mut dst) = (io::stdin().lock(), io::stdout().lock());
-    let (mut enc, mut ending): (Option<Encoder>, Vec<Encoder>) = (None, Vec::new());
+    let (mut enc, mut ending): (HashMap<usize, Encoder>, Vec<Encoder>) = (HashMap::new(), Vec::new());
     let (mut place, mut busy, mut told): (PathBuf, f64, Option<Instant>) = (std::env::current_dir().unwrap_or_default(), 0., None);
     let mut blob: Vec<P4> = Vec::new(); // in fours, so that the data starts on a round address
     let mut reply = |body: String, data: &[u8], place: &Path, now: bool| {
@@ -897,26 +1162,34 @@ fn main() {
             let good = || Ok(("\"ok\":true".to_string(), Vec::new(), false));
             while let Some(i) = ending.iter().position(|e| e.end.is_finished()) { ending.remove(i).end.join().unwrap_or(Err("The encoder's thread fell over".into()))?; }
             match m.get("cmd").text() {
-                "open" => { place = Path::new(m.get("file").text()).parent().unwrap_or(Path::new(".")).to_path_buf(); enc = Some(Encoder::open(&m)?); good() }
+                "open" => { place = Path::new(m.get("file").text()).parent().unwrap_or(Path::new(".")).to_path_buf(); let e = Encoder::open(&m)?; enc.insert(m.get("to").us(), e); good() }
                 "status" => Ok(("\"now\":true".into(), Vec::new(), true)),
                 "frame" => {
                     let t = Instant::now();
                     let Some(img) = r.draw(&m, d)? else { busy += t.elapsed().as_secs_f64(); return good() };
                     let (w, h) = (m.get("w").us(), m.get("h").us());
-                    if m.get("sink").text() != "video" { return Ok(("\"ok\":true".into(), r.rgb(img, w, h, m.get("dither").or(1.) as f32), false)); }
+                    let (sink, dither) = (m.get("sink").text(), m.get("dither").or(1.) as f32);
+                    if sink == "png" { let (rows, n) = r.png(img, w, h, dither); return Ok((format!("\"ok\":true,\"depth\":{n}"), rows, false)); }
+                    if sink == "jpeg" { return Ok(("\"ok\":true".into(), r.jpeg(img, w, h, m.get("quality").or(80.)), false)); }
+                    if sink != "video" {
+                        let shape = Shape::of(sink, m.get("matrix").text())?;
+                        let mut buf = vec![0u8; shape.bytes(w, h)];
+                        r.pack(img, w, h, &shape, dither, &mut buf);
+                        return Ok(("\"ok\":true".into(), buf, false));
+                    }
                     busy += t.elapsed().as_secs_f64();
-                    let e = enc.as_ref().ok_or("No file is open")?;
+                    let e = enc.get(&m.get("to").us()).ok_or("No file is open")?;
                     let mut buf = e.free.recv().map_err(|_| "Encoder stopped")?;
                     let t = Instant::now();
-                    r.nv12(img, w, h, &mut buf);
+                    r.pack(img, w, h, &e.shape, dither, &mut buf);
                     let s = t.elapsed().as_secs_f64();
                     busy += s;
-                    if let Some(q) = &mut r.times { *q.entry("to nv12".into()).or_default() += s; }
+                    if let Some(q) = &mut r.times { *q.entry("pack".into()).or_default() += s; }
                     e.to.send(Some(buf)).map_err(|_| "Encoder stopped")?;
                     good()
                 }
                 "close" => {
-                    if let Some(e) = enc.take() { e.lost.store((m.get("lost").num() != 0.) as usize, SeqCst); let _ = e.to.send(None); ending.push(e); }
+                    if let Some(e) = enc.remove(&m.get("to").us()) { e.lost.store((m.get("lost").num() != 0.) as usize, SeqCst); let _ = e.to.send(None); ending.push(e); }
                     good()
                 }
                 "settle" => {

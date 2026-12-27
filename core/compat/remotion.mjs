@@ -1,5 +1,7 @@
 /** The part of the Remotion API that pure pictures use, written for this renderer. Sound draws nothing here, it is
  *  only noted, and joined to the finished picture. The functions of time are Remotion's own, so every movement is the same. */
+import fs from 'node:fs';
+import path from 'node:path';
 import React from 'react';
 import {fileOf, media} from '../media.mjs';
 
@@ -26,15 +28,47 @@ const FILL = [['top', 0, has(['top-', 'inset-'], true)], ['left', 0, has(['left-
 export const AbsoluteFill = ({style, children, ref, ...more}) =>
   h('div', {...more, style: {position: 'absolute', ...Object.fromEntries(FILL.filter(([, , given]) => !given(more.className)).map(([k, v]) => [k, v])), ...style}}, children);
 
-export const Sequence = ({from = 0, trimBefore = 0, playbackRate = 1, loop = false, freeze, durationInFrames, layout, style, className, hidden, width, height, children}) => {
+/** What `cropLeft` and its like cut away: parts of the width and height. */
+const cropped = ({cropLeft, cropRight, cropTop, cropBottom}, style) => {
+  const cut = (a = 0, b = 0) => {
+    const v = [a, b].map((q) => Math.min(1, Math.max(0, q)));
+    return v[0] + v[1] > 1 ? [0.5, 0.5] : v;
+  };
+  const [l, r] = cut(cropLeft, cropRight), [t, b] = cut(cropTop, cropBottom), px = (v) => (typeof v === 'number' ? `${v}px` : v);
+  if (!l && !r && !t && !b) return style;
+  const corners = ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft'].map((k) => px(style?.[`border${k}Radius`])), round = px(style?.borderRadius) || (corners.some(Boolean) ? corners.map((q) => q ?? '0px').join(' ') : '');
+  return {...style, clipPath: `inset(${[t, r, b, l].map((v) => `${v * 100}%`).join(' ')}${round ? ` round ${round}` : ''})`};
+};
+/** The frame at which time stands still for what begins at `rel`: it counts on the timeline of the film, from its first frame to its last. */
+const held = (frame, rel = 0, rate, length) => {
+  const at = frame / rate + rel;
+  return at < 0 ? -rel * rate : at > length - 1 ? (length - 1 - rel) * rate : frame;
+};
+export const Sequence = ({from = 0, trimBefore = 0, playbackRate = 1, loop = false, freeze, durationInFrames, layout, style, className, hidden, width, height, ref, children, ...more}) => {
   const c = React.useContext(Clock), all = React.useContext(Config).durationInFrames, own = durationInFrames === undefined || durationInFrames === Infinity ? all : durationInFrames;
   const whole = loop ? Infinity : (durationInFrames ?? Infinity) / playbackRate, period = loop ? own / playbackRate : 0, f = c.frame - from, near = 1e-9 * Math.max(1, Math.abs(c.frame));
   if (hidden || f < -near || f - whole >= -near) return null;
   const turn = loop ? Math.floor(f / period + 1e-9) : 0, off = from + turn * period - trimBefore / playbackRate, start = c.start + off / c.rate;
-  const value = {abs: c.abs, frame: freeze ?? (c.frame - off) * playbackRate, start, rate: c.rate * playbackRate, first: Math.max(0, c.first, c.start + (from + turn * period) / c.rate), length: own,
+  const rel = off / c.rate, rate = c.rate * playbackRate;
+  const value = {abs: c.abs, frame: typeof freeze === 'number' ? held(freeze, rel, rate, all) : (c.frame - off) * playbackRate, start, rel, rate, first: Math.max(0, c.first, c.start + (from + turn * period) / c.rate), length: own,
     loop: loop ? {iteration: turn, durationInFrames: own} : c.loop, still: c.still || typeof freeze === 'number', width: width || c.width, height: height || c.height};
-  return h(Clock.Provider, {value}, layout === 'none' ? children : h(AbsoluteFill, {style: {flexDirection: undefined, ...(width || height ? {width, height} : null), ...style}, className}, children));
+  return h(Clock.Provider, {value}, layout === 'none' ? children : h(AbsoluteFill, {ref, style: cropped(more, {flexDirection: undefined, ...(width || height ? {width, height} : null), ...style}), className}, children));
 };
+export const Track = (p) => h(Sequence, {...p, layout: 'none'});
+/** The part of the props that is about time, and the rest. */
+const timed = ({from, trimBefore, playbackRate, loop, freeze, durationInFrames, hidden, name, showInTimeline, premountFor, postmountFor, styleWhilePremounted, styleWhilePostmounted, cropLeft, cropRight, cropTop, cropBottom, style, ...own}) =>
+  [{from, trimBefore, playbackRate, loop, freeze, durationInFrames, hidden, layout: 'none'}, {...own, style: cropped({cropLeft, cropRight, cropTop, cropBottom}, style)}];
+const plays = (what) => function Timed(p) {
+  const [time, own] = timed(p);
+  return h(Sequence, time, h(what, own));
+};
+const tags = new Map();
+/** Interactive.Div and its like: elements with a time of their own. */
+export const Interactive = new Proxy({create: ({Component}) => plays(Component), withSchema: ({Component, wrapInSequence}) => (wrapInSequence ? plays(Component) : Component), makeRemotionComponentIdentity: ({componentName}) => componentName}, {get: (o, k) => {
+  if (k in o || typeof k !== 'string') return o[k];
+  if (!/^[A-Z][a-zA-Z\d]*$/.test(k)) return undefined;
+  return tags.get(k) || tags.set(k, plays(k.toLowerCase())).get(k);
+}});
 const flat = (c) => React.Children.toArray(c).flatMap((q) => (q && q.type === React.Fragment ? flat(q.props.children) : [q]));
 export const Series = ({children}) => {
   let at = 0;
@@ -46,8 +80,9 @@ export const Series = ({children}) => {
 };
 Series.Sequence = () => null;
 export const Freeze = ({frame, active = true, children}) => {
-  const c = React.useContext(Clock);
-  return (typeof active === 'function' ? active(c.frame) : active) ? h(Clock.Provider, {value: {...c, frame, still: true}}, children) : children;
+  const c = React.useContext(Clock), {durationInFrames} = React.useContext(Config);
+  if (!Number.isFinite(frame)) throw new Error(`<Freeze> needs a number as its frame, not ${frame}`);
+  return (typeof active === 'function' ? active(c.frame) : active) ? h(Clock.Provider, {value: {...c, frame: held(frame, c.rel, c.rate, durationInFrames), still: true}}, children) : children;
 };
 export const Loop = ({durationInFrames, times = Infinity, playbackRate = 1, children, ...more}) => {
   const c = React.useContext(Clock), period = durationInFrames / playbackRate, turn = Math.max(0, Math.floor(c.frame / period + 1e-9));
@@ -56,14 +91,28 @@ export const Loop = ({durationInFrames, times = Infinity, playbackRate = 1, chil
 };
 Loop.useLoop = () => React.useContext(Clock).loop;
 
+/** What only a browser can do. `needs` lists it, frame by frame: such a film has to be drawn by Remotion itself. `left` lists what is
+ *  missing in the picture alone. */
+export const needs = [], left = [];
+export const browser_ = (what) => {
+  needs.push(what);
+  throw new Error(`${what} needs a browser`);
+};
+let view = {width: 1920, height: 1080, scale: 1};
+export const view_ = (v) => (v ? (view = v) : view);
+/** Stands for something of Remotion that is not known here: it may be imported, but not used. */
+export const stub_ = (name) => new Proxy(function () {}, {get: (o, k) => (k in o || typeof k === 'symbol' || k === '$$typeof' || k === 'then' ? o[k] : browser_(`${name}.${k}`)), apply: () => browser_(name), construct: () => browser_(name)});
+/** The few inner parts of Remotion that its other packages ask for. */
+export const Internals = new Proxy({Log: Object.fromEntries(['error', 'warn', 'info', 'verbose', 'trace'].map((k) => [k, () => {}])), useReportRenderError: () => (e) => cancelRender(e)}, {get: (o, k) => (k in o || typeof k === 'symbol' || k === 'then' ? o[k] : browser_(`Internals.${k}`))});
 const none = () => null, cannot = (name) => () => {
-  throw new Error(`<${name}> cannot be drawn by this renderer: render this composition with Remotion itself`);
+  left.push(`<${name}> is not drawn`);
+  return null;
 };
 /** The sounds of the frame that is being evaluated: {id, src, t, rate, pitch, volume}: how many seconds into the file it is,
  *  how fast it runs, and how much higher it sounds. The same `id` in the next frame is the same sound going on. */
 export const heard = [];
 let publicDir = 'public';
-export const public_ = (dir) => void (publicDir = dir);
+export const public_ = (dir) => void (publicDir = dir), dir_ = () => publicDir;
 /** The length in seconds of a video or sound file. */
 export const secondsOf = (src, picture) => {
   const file = fileOf(src, publicDir), m = media(file);
@@ -80,8 +129,9 @@ const Trim = React.createContext(0);
 const least = (a, b) => (a === undefined ? b : b === undefined ? a : Math.min(a, b));
 /** <Video>, <Audio> and their relatives. `pitched`: whether a changed speed leaves the pitch alone unless told otherwise. */
 export const player = (picture, pitched, look = (p) => p) => {
-  const Inner = ({src, playbackRate = 1, volume = 1, muted, toneFrequency = 1, preservePitch = pitched, transparent, headless, showSound = true, loopVolumeCurveBehavior, ...p}) => {
+  const Inner = ({onVideoFrame, src, playbackRate = 1, volume = 1, muted, toneFrequency = 1, preservePitch = pitched, transparent, headless, showSound = true, loopVolumeCurveBehavior, ...p}) => {
     const c = React.useContext(Clock), {fps} = React.useContext(Config), base = React.useContext(Trim), rate = playbackRate * c.rate;
+    if (onVideoFrame) browser_('onVideoFrame');
     const t = Math.max(0, base + (c.frame - base) * playbackRate) / fps, since = c.frame + (c.start - c.first) * c.rate + (loopVolumeCurveBehavior === 'extend' && c.loop ? c.loop.iteration * c.loop.durationInFrames : 0);
     if (!muted && !c.still) {
       const v = Math.max(0, typeof volume === 'function' ? volume(since) : volume);
@@ -109,38 +159,108 @@ export const Html5Audio = player(false, true), Audio = Html5Audio, Artifact = no
 export const OffthreadVideo = player(true, true, whole), Html5Video = OffthreadVideo, Video = OffthreadVideo, AnimatedImage = cannot('AnimatedImage'), IFrame = cannot('IFrame');
 export const Img = ({onError, maxRetries, pauseWhenLoading, delayRenderRetries, delayRenderTimeoutInMilliseconds, ...p}) => h('img', p);
 export const staticFile = (f) => `public:${f.replace(/^\//, '')}`;
-export const delayRender = () => 0, continueRender = () => {}, cancelRender = (e) => { throw e; };
+/** Every file of the public folder. */
+export const getStaticFiles = () => {
+  if (!fs.existsSync(publicDir)) return [];
+  return fs.readdirSync(publicDir, {recursive: true, withFileTypes: true}).filter((f) => f.isFile()).map((f) => {
+    const file = path.join(f.parentPath, f.name), name = path.relative(publicDir, file).replace(/\\/g, '/'), {size, mtimeMs} = fs.statSync(file);
+    return {name, src: staticFile(name), sizeInBytes: size, lastModified: Math.round(mtimeMs)};
+  });
+};
+export const watchStaticFile = () => ({cancel: () => {}}), prefetch = (src) => ({free: () => {}, waitUntilDone: async () => src.replace(/#.*$/, '')});
+export const useBufferState = () => ({delayPlayback: () => ({unblock: () => {}})}), useCurrentScale = () => 1, usePixelDensity = () => view.scale, useIsInsideNonPremountFreeze = () => React.useContext(Clock).still;
+export class MediaPlaybackError extends Error {}
+/** Pictures with effects are drawn by a browser's canvas; without them they are boxes and pictures like any other. */
+export const createEffect = (what) => (p) => ({what, p}), createEffectImplementation = createEffect;
+const flatly = (name, draw) => plays(({effects, effectsOutputSize, pixelDensity, ...p}) => (effects?.length ? browser_(`<${name} effects>`) : draw(p)));
+export const Solid = flatly('Solid', ({width, height, color, style, ...p}) => h('svg', {...p, width, height, style: {width, height, ...style, background: color}}));
+export const CanvasImage = flatly('CanvasImage', ({fit: how = 'fill', style, maxRetries, pauseWhenLoading, delayRenderRetries, delayRenderTimeoutInMilliseconds, ...p}) => h('img', {...p, style: {objectFit: how, ...style}}));
+/** Loading that a frame has to wait for. */
+const open = new Map();
+let handles = 0, wake = [], lost = null;
+export const delayRender = (label, {timeoutInMilliseconds, retries = 0} = {}) => (open.set(++handles, {label: label || 'no label', since: Date.now(), ms: timeoutInMilliseconds, retries}), handles);
+export const continueRender = (handle) => {
+  if (handle === undefined) throw new Error('continueRender() needs the number that delayRender() gave');
+  open.delete(handle);
+  wake.splice(0).forEach((f) => f());
+};
+export const cancelRender = (e) => {
+  lost = e instanceof Error ? e : new Error(String(e));
+  wake.splice(0).forEach((f) => f());
+  throw lost;
+};
+/** Waits for what is loading; true when there was something to wait for. With `changed` it comes back as soon as something else is known
+ *  too: the picture may have changed. `ms`: how long a loading may take unless it says so itself. */
+export async function loaded(ms = 30000, changed) {
+  const waited = open.size > 0;
+  while (open.size && !lost) {
+    let timer;
+    const end = ({since, ms: own, retries}) => since + (own ?? ms) * (1 + retries), next = Math.min(...[...open.values()].map(end));
+    await Promise.race([new Promise((r) => wake.push(r)), new Promise((r) => (timer = setTimeout(r, Math.max(1, next - Date.now())))), ...(changed ? [changed()] : [])]);
+    clearTimeout(timer);
+    const late = [...open.values()].filter((q) => Date.now() >= end(q));
+    if (late.length) throw new Error(`delayRender() was called ("${late.map((q) => q.label).join('", "')}") and not continued within ${(late[0].ms ?? ms) / 1000} seconds`);
+    if (changed) break;
+  }
+  if (lost) throw lost;
+  return waited;
+}
 export const useDelayRender = () => ({delayRender, continueRender, cancelRender});
+/** fetch() that also knows the files of the project. */
+export const fetch_ = async (input, init) => {
+  const url = String(input?.url ?? input);
+  if (/^(https?|data|blob):/i.test(url)) return globalThis.fetch(input, init);
+  const file = fileOf(url, publicDir), there = fs.existsSync(file) && fs.statSync(file).isFile();
+  return there ? new Response(fs.readFileSync(file), {headers: {'content-type': TYPES[path.extname(file).slice(1).toLowerCase()] || 'application/octet-stream', 'content-length': String(fs.statSync(file).size)}}) : new Response('Not found', {status: 404, statusText: `There is no ${file}`});
+};
+const TYPES = {json: 'application/json', srt: 'text/plain', vtt: 'text/vtt', txt: 'text/plain', csv: 'text/csv', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', mp3: 'audio/mpeg', wav: 'audio/wav', mp4: 'video/mp4', webm: 'video/webm'};
 let given = {};
-export const getInputProps = () => given, getRemotionEnvironment = () => ({isRendering: true, isStudio: false, isPlayer: false});
+const ENV = {isRendering: true, isStudio: false, isPlayer: false, isReadOnlyStudio: false, isClientSideRendering: false};
+export const getInputProps = () => given, getRemotionEnvironment = () => ENV, useRemotionEnvironment = () => ENV;
 
 let root = null;
 export const registerRoot = (c) => void (root = c);
 export const getRoot = () => root;
-export const Composition = none, Still = () => null, Folder = ({children}) => children;
+/** What the root component shows is found by drawing it once. */
+let found = null;
+export const Composition = (p) => (found?.push({...p, still: false}), null), Still = (p) => (found?.push({...p, still: true}), null), Folder = ({children}) => children;
 
-/** Every <Composition> and <Still> of the root component, in order. */
-export async function all_() {
+/** Every <Composition> and <Still> of the root component, in order. `run`: settle() of the renderer. */
+export async function all_(run) {
   if (!root) throw new Error('The entry file does not call registerRoot()');
-  const out = [], walk = (e) => {
-    if (Array.isArray(e)) return e.forEach(walk);
-    if (!e || typeof e !== 'object') return;
-    if (e.type === Composition || e.type === Still) out.push({...e.props, still: e.type === Still});
-    else if (typeof e.type === 'function') walk(e.type(e.props));
-    else walk(e.props?.children);
-  };
-  walk(h(root));
+  await run(() => h(root), {again: () => (found = [])});
+  const out = found;
+  found = null;
   return out.map((c) => ({...c, fps: c.fps ?? 30, durationInFrames: c.still ? 1 : c.durationInFrames}));
 }
 /** One composition, ready to be played: its size, length and props, after calculateMetadata() if it has one. */
-export async function one_(id, more) {
+export async function one_(run, id, more) {
   given = more;
-  const list = await all_(), c = list.find((q) => q.id === id);
+  const list = await all_(run), c = list.find((q) => q.id === id);
   if (!c) throw new Error(`No composition ${id}. There are: ${list.map((q) => q.id).join(', ')}`);
+  return ready(c, more);
+}
+/** The component of a composition. */
+export async function load_(run, id, more) {
+  given = more;
+  const c = (await all_(run)).find((q) => q.id === id);
+  return c.component || (await c.lazyComponent()).default;
+}
+/** All of them, one after the other. */
+export async function every_(run, more) {
+  given = more;
+  const out = [];
+  for (const c of await all_(run)) out.push(await ready(c, more));
+  return out;
+}
+async function ready(c, more) {
+  const {id} = c;
   const defaultProps = c.defaultProps || {}, props = {...defaultProps, ...more};
   const meta = c.calculateMetadata ? await c.calculateMetadata({defaultProps, props, compositionId: id, abortSignal: new AbortController().signal, isRendering: true}) : {};
-  const component = c.component || (await c.lazyComponent()).default, pick = (k) => meta[k] ?? c[k];
-  const one = {id, component, props: meta.props || props, width: pick('width'), height: pick('height'), fps: pick('fps'), durationInFrames: pick('durationInFrames')};
+  const pick = (k) => meta[k] ?? c[k];
+  const one = {id, props: meta.props || props, defaultProps, width: pick('width'), height: pick('height'), fps: pick('fps'), durationInFrames: pick('durationInFrames')};
+  for (const k of ['defaultCodec', 'defaultOutName', 'defaultVideoImageFormat', 'defaultPixelFormat', 'defaultProResProfile', 'defaultSampleRate']) one[k] = meta[k] ?? null;
   for (const k of ['width', 'height', 'fps', 'durationInFrames']) if (!(one[k] > 0)) throw new Error(`${id} has no ${k}`);
+  await loaded();
   return one;
 }

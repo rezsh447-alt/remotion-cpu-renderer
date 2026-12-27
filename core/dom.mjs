@@ -1,0 +1,539 @@
+/** Elements for a film's code: what a ref holds, and what document.createElement() gives. They can be measured, changed and put together.
+ *  Whatever else a real page could do says that it needs a browser. */
+import {find} from './css.mjs';
+import {flatten, ID, Poly, polyLength} from './geom.mjs';
+import {mapBox} from './html.mjs';
+import {parseHtml, styleOf} from './markup.mjs';
+import {fileOf, media} from './media.mjs';
+import {arrive} from './remote.mjs';
+import {Frame} from './svg.mjs';
+import {layout, tune} from './text.mjs';
+import {len, longhands} from './values.mjs';
+
+/** What the last frame asked for and only a browser can do. */
+export const asked = new Set();
+export const lacks = (what) => {
+  asked.add(what);
+  throw new Error(`${what} needs a browser`);
+};
+
+/** The page that is measured, the tree that React has made for it, and how often something was changed by hand. */
+let page = {width: 1920, height: 1080, dir: 'public', css: '', faces: () => []}, tree = [], changes = 0, byHand = false;
+export const setPage = (p) => {
+  page = {...page, ...p};
+  changes++;
+};
+/** React's new tree. */
+export const setTree = (nodes) => {
+  tree = nodes;
+  changes++;
+};
+/** The elements of the whole page that a selector means. */
+export const inPage = (text, roots) => [...find(finished(tree), text), ...roots.flatMap((r) => find([r[OWN].node()], text))].map(standIn);
+const change = (e) => {
+  changes++;
+  if (e.el || e.up) byHand = true;
+};
+/** The tree with what was changed by hand. */
+const mend = (n) => {
+  if (typeof n === 'string') return n;
+  const q = {...n, c: n.c.map(mend)};
+  return n.node ? n.node[OWN].mended(q) : q;
+};
+export const finished = (nodes) => (byHand ? nodes.map(mend) : nodes);
+
+const OWN = Symbol('own');
+/** React's elements that a film's code has come upon without a ref, by their place in the tree. */
+export const named = new Map();
+const keyOf = (n) => `${n.at}<${n.t}`;
+/** What a film's code gets for an element of a tree. */
+const standIn = (n) => {
+  if (n.node) return n.node;
+  const e = named.get(keyOf(n)) ?? element(n.t);
+  if (n.at !== undefined) named.set(keyOf(n), e), e.own(n);
+  return e;
+};
+/** The document of the film that is running, for `ownerDocument`. */
+export const world = {document: null};
+const camel = (k) => (k.startsWith('--') ? k : k.replace(/^-ms-/, 'ms-').replace(/-([a-z])/g, (_, c) => c.toUpperCase()));
+const NAMES = {class: 'className', for: 'htmlFor'};
+class Words {
+  constructor(data) {
+    this.nodeType = 3;
+    this.data = String(data);
+    this.up = null;
+  }
+  get textContent() { return this.data; }
+  set textContent(v) { this.data = String(v), changes++; }
+  get nodeValue() { return this.data; }
+  set nodeValue(v) { this.textContent = v; }
+  get parentNode() { return this.up; }
+  remove() { this.up?.removeChild(this); }
+}
+export const words = (data) => new Words(data);
+const node = (e) => (e instanceof Words ? e.data : e[OWN].node());
+const rect = ([x, y, r, b]) => {
+  const q = {x, y, width: r - x, height: b - y, left: x, top: y, right: r, bottom: b};
+  return Object.defineProperty(q, 'toJSON', {value: () => ({...q})});
+};
+
+class Element {
+  constructor(tag) {
+    this.localName = tag;
+    this.nodeType = 1;
+    /** React's own element, when the ref of one holds this; then what follows is only what was changed by hand: `more` stands behind React's
+     *  children, `kids` in their place. */
+    this.el = null;
+    this.key = '';
+    this.root = false;
+    this.ready = this.size = null;
+    this.more = [];
+    this.up = null;
+    this.attrs = {};
+    this.look = {};
+    this.kids = null;
+    this.on = {};
+    this.scrollTop = this.scrollLeft = 0;
+  }
+  get [OWN]() { return this; }
+  get tagName() { return /^[a-z][a-z0-9]*$/.test(this.localName) && !DRAWN.has(this.localName) ? this.localName.toUpperCase() : this.localName; }
+  get nodeName() { return this.tagName; }
+  get ownerDocument() { return world.document; }
+  /** React's element of the tree that is being made. */
+  own(el) {
+    this.el = el;
+    this.key = keyOf(el);
+    el.node = this.me;
+  }
+  node() {
+    return this.el ? mend(this.el) : {t: this.localName, p: {...this.attrs, style: this.look}, c: (this.kids || []).map(node), node: this.me};
+  }
+  mended(n) {
+    const {style, ...attrs} = this.attrs;
+    return {...n, p: {...n.p, ...attrs, style: {...n.p.style, ...this.look}}, c: [...(this.kids ? this.kids.map(node) : n.c), ...this.more.map(node)]};
+  }
+
+  /* what it looks like */
+  get style() {
+    const e = this, at = () => ({...e.el?.p.style, ...e.look}), put = (k, v) => {
+      const name = camel(String(k));
+      if (v === '' || v === null || v === undefined) e.el ? (e.look[name] = undefined) : delete e.look[name];
+      else e.look[name] = String(v);
+      change(e);
+    };
+    const own = {setProperty: (k, v) => put(k, v), removeProperty: (k) => put(k, ''), getPropertyValue: (k) => String(at()[camel(k)] ?? '')};
+    return new Proxy(own, {
+      get: (o, k) => (k in o ? o[k] : k === 'cssText' ? Object.entries(at()).map(([q, v]) => `${q.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}: ${v};`).join(' ') : typeof k === 'string' ? at()[camel(k)] ?? '' : undefined),
+      set: (o, k, v) => {
+        if (k === 'cssText') {
+          e.look = {};
+          for (const [q, x] of Object.entries(styleOf(String(v)))) put(q, x);
+          change(e);
+        } else put(k, v);
+        return true;
+      },
+    });
+  }
+  set style(v) { this.style.cssText = v; }
+  get className() { return String(this.attrs.className ?? this.el?.p.className ?? ''); }
+  set className(v) { this.setAttribute('class', v); }
+  get classList() {
+    const all = () => this.className.split(/\s+/).filter(Boolean), put = (l) => (this.className = [...new Set(l)].join(' '));
+    return {add: (...c) => void put([...all(), ...c]), remove: (...c) => void put(all().filter((q) => !c.includes(q))), contains: (c) => all().includes(c),
+      toggle: (c, on = !all().includes(c)) => (put(on ? [...all(), c] : all().filter((q) => q !== c)), on)};
+  }
+  get id() { return String(this.getAttribute('id') ?? ''); }
+  set id(v) { this.setAttribute('id', v); }
+  get dataset() {
+    const name = (k) => `data-${String(k).replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+    return new Proxy({}, {get: (_, k) => this.getAttribute(name(k)) ?? undefined, set: (_, k, v) => (this.setAttribute(name(k), v), true)});
+  }
+  getAttribute(k) {
+    if (k === 'style') return this.style.cssText;
+    const q = NAMES[k] || (/^(data|aria)-/.test(k) ? k : camel(k)), v = q in this.attrs ? this.attrs[q] : this.el?.p[q];
+    return v === undefined || v === null ? null : String(v);
+  }
+  hasAttribute(k) { return this.getAttribute(k) !== null; }
+  setAttribute(k, v) {
+    if (k === 'style') this.style.cssText = v;
+    else this.attrs[NAMES[k] || (/^(data|aria)-/.test(k) ? k : camel(k))] = String(v);
+    change(this);
+  }
+  setAttributeNS(_, k, v) { this.setAttribute(k.replace(/^xlink:href$/, 'href'), v); }
+  removeAttribute(k) {
+    if (k === 'style') this.look = {};
+    else this.attrs[NAMES[k] || camel(k)] = undefined;
+    change(this);
+  }
+  addEventListener(k, f) { (this.on[k] ||= []).push(f); }
+  removeEventListener(k, f) { this.on[k] = (this.on[k] || []).filter((q) => q !== f); }
+  dispatchEvent() { return true; }
+
+  /* what is in it */
+  get childNodes() { return [...this.inside()]; }
+  get children() { return this.inside().filter((q) => q.nodeType === 1); }
+  get firstChild() { return this.inside()[0] ?? null; }
+  get lastChild() { return this.inside().at(-1) ?? null; }
+  get firstElementChild() { return this.children[0] ?? null; }
+  get childElementCount() { return this.children.length; }
+  get parentNode() {
+    if (!this.el || this.up) return this.up;
+    let out = null;
+    const look = (n) => {
+      if (out || typeof n === 'string') return;
+      if (n.c.includes(this.el)) out = n;
+      else n.c.forEach(look);
+    };
+    tree.forEach(look);
+    return out ? standIn(out) : (frame_ ??= rootElement('div'));
+  }
+  get parentElement() { return this.parentNode; }
+  get nextElementSibling() { return beside(this, 1, 'children'); }
+  get previousElementSibling() { return beside(this, -1, 'children'); }
+  get nextSibling() { return beside(this, 1, 'childNodes'); }
+  get previousSibling() { return beside(this, -1, 'childNodes'); }
+  get isConnected() {
+    let q = this;
+    while (q.up) q = q.up[OWN];
+    return !!q.el || q.root === true;
+  }
+  inside() {
+    if (!this.el) return this.kids || [];
+    return [...(this.kids ?? this.el.c.map((c) => (typeof c === 'string' ? words(c) : standIn(c)))), ...this.more];
+  }
+  put(list, at) {
+    const mine = !this.el;
+    if (mine || at === undefined) {
+      const to = mine ? (this.kids ||= []) : this.more;
+      at ??= to.length;
+      for (const q of list) {
+        const k = q !== null && typeof q === 'object' ? q : words(q);
+        if (k.nodeType !== 3 && k[OWN].el) lacks('moving an element that React has made');
+        k.remove?.();
+        at = Math.min(at, to.length);
+        to.splice(at++, 0, k);
+        k.up = this.me;
+      }
+      change(this);
+    } else lacks('putting an element among those that React has made');
+  }
+  /* what a selector means in it */
+  querySelectorAll(text) { return find(this.node().c, text).map(standIn); }
+  querySelector(text) { return this.querySelectorAll(text)[0] ?? null; }
+  getElementsByTagName(tag) { return this.querySelectorAll(tag); }
+  getElementsByClassName(all) { return this.querySelectorAll(all.trim().split(/\s+/).map((c) => `.${c}`).join('')); }
+  matches(text) {
+    let top = this;
+    while (top.up) top = top.up[OWN];
+    return find(top.el ? finished(tree) : [top.node()], text).some((n) => is(n, this));
+  }
+  closest(text) {
+    for (let q = this; q && !q.root; q = q.parentNode?.[OWN]) if (q.matches(text)) return q.me;
+    return null;
+  }
+  appendChild(k) {
+    this.put([k]);
+    return k;
+  }
+  append(...k) { this.put(k); }
+  prepend(...k) { this.put(k, 0); }
+  insertBefore(k, next) {
+    this.put([k], next ? this.inside().indexOf(next) : undefined);
+    return k;
+  }
+  removeChild(k) {
+    const from = this.kids?.includes(k) ? this.kids : this.more;
+    if (!from.includes(k)) throw new Error('The node to be removed is not a child of this node');
+    from.splice(from.indexOf(k), 1);
+    k.up = null;
+    change(this);
+    return k;
+  }
+  remove() {
+    if (this.up) this.up.removeChild(this.me);
+    else if (this.el) lacks('removing an element that React has made');
+  }
+  replaceChildren(...k) {
+    for (const q of [...(this.kids || []), ...this.more]) q.up = null;
+    this.kids = [];
+    this.more = [];
+    if (this.el) k.length ? this.put(k) : change(this);
+    else this.put(k);
+  }
+  contains(q) {
+    for (let p = q; p; p = p.parentNode) if (p === this.me) return true;
+    return false;
+  }
+  get textContent() {
+    const text = (n) => (typeof n === 'string' ? n : n.c.map(text).join(''));
+    return this.node().c.map(text).join('');
+  }
+  set textContent(v) { v === '' || v === null ? this.replaceChildren() : this.replaceChildren(words(v)); }
+  get innerText() { return this.textContent; }
+  set innerText(v) { this.textContent = v; }
+  set innerHTML(html) {
+    const made = (n) => {
+      if (typeof n === 'string') return words(n);
+      const e = element(n.t), {style, ...attrs} = n.p;
+      Object.assign(e[OWN], {attrs, look: style || {}});
+      e[OWN].put(n.c.map(made));
+      return e;
+    };
+    this.replaceChildren(...parseHtml(String(html)).map(made));
+  }
+
+  /* how large it is */
+  getBoundingClientRect() {
+    if (this.root) return rect([0, 0, page.width, page.height]);
+    const w = where(this);
+    return rect(w ? w.seen : [0, 0, 0, 0]);
+  }
+  getClientRects() { return where(this) ? [this.getBoundingClientRect()] : []; }
+  /** The box inside its padding, as a ResizeObserver tells it. */
+  inner() {
+    const b = where(this)?.box, [t, r, o, l] = b ? b.pd : [0, 0, 0, 0];
+    return rect(b ? [l, t, l + Math.max(0, b.w - b.bd[1] - b.bd[3] - l - r), t + Math.max(0, b.h - b.bd[0] - b.bd[2] - t - o)] : [0, 0, 0, 0]);
+  }
+  get offsetWidth() { return this.root ? page.width : Math.round(where(this)?.w ?? 0); }
+  get offsetHeight() { return this.root ? page.height : Math.round(where(this)?.h ?? 0); }
+  get offsetLeft() { return Math.round(where(this)?.left ?? 0); }
+  get offsetTop() { return Math.round(where(this)?.top ?? 0); }
+  get clientWidth() { return this.root ? page.width : Math.round(where(this)?.inner?.w ?? 0); }
+  get clientHeight() { return this.root ? page.height : Math.round(where(this)?.inner?.h ?? 0); }
+  get clientLeft() { return Math.round(where(this)?.box?.bd[3] ?? 0); }
+  get clientTop() { return Math.round(where(this)?.box?.bd[0] ?? 0); }
+  get scrollWidth() { return Math.round(where(this)?.full?.()[0] ?? 0); }
+  get scrollHeight() { return Math.round(where(this)?.full?.()[1] ?? 0); }
+
+  /* shapes of a drawing */
+  getTotalLength() { return polyLength(outline(this)); }
+  getPointAtLength(at) {
+    const p = outline(this);
+    let left = Math.max(0, at), last = {x: p.x[0] ?? 0, y: p.y[0] ?? 0}, from = 0;
+    for (const end of p.ends) {
+      for (let i = from + 1; i < end; i++) {
+        const l = Math.hypot(p.x[i] - p.x[i - 1], p.y[i] - p.y[i - 1]);
+        if (left <= l && l) return {x: p.x[i - 1] + ((p.x[i] - p.x[i - 1]) * left) / l, y: p.y[i - 1] + ((p.y[i] - p.y[i - 1]) * left) / l};
+        left -= l;
+        last = {x: p.x[i], y: p.y[i]};
+      }
+      from = end;
+    }
+    return last;
+  }
+  getBBox() {
+    const [f, n, s] = drawn(this), b = f.bounds(n, ID, s, true, f.scale) || [0, 0, 0, 0];
+    return rect(b);
+  }
+  getComputedTextLength() {
+    const [f, n, s] = drawn(this);
+    return f.line(n, {s, m: ID, box: {w: page.width, h: page.height}}).width;
+  }
+
+  /* pictures */
+  get src() { return String(this.attrs.src ?? this.el?.p.src ?? ''); }
+  set src(v) {
+    this.attrs.src = String(v);
+    change(this);
+    if (this.localName !== 'img') return;
+    this.size = null;
+    const at = this.attrs.src, call = (k, e) => {
+      this.on[`on${k}`]?.call(this.me, e);
+      for (const f of this.on[k] || []) f.call(this.me, e);
+    };
+    this.ready = arrive(at).then(() => {
+      if (this.attrs.src !== at) return;
+      this.size = new Frame(1, 1, 1, page.dir).pixels(at);
+      if (!this.size) throw new Error(`There is no picture at ${at.slice(0, 100)}`);
+    });
+    this.ready.then(() => call('load', {type: 'load', target: this.me}), (e) => call('error', e));
+  }
+  get complete() { return !this.src || !!this.size; }
+  get naturalWidth() { return this.size?.[0] ?? this.natural(0); }
+  get naturalHeight() { return this.size?.[1] ?? this.natural(1); }
+  natural(k) { return this.src ? new Frame(1, 1, 1, page.dir).pixels(this.src)?.[k] ?? 0 : 0; }
+  get width() { return this.pixels('width', 0); }
+  set width(v) { this.setAttribute('width', v); }
+  get height() { return this.pixels('height', 1); }
+  set height(v) { this.setAttribute('height', v); }
+  pixels(k, i) {
+    const own = this.getAttribute(k);
+    return own !== null ? parseFloat(own) || 0 : this.localName === 'canvas' ? [300, 150][i] : where(this) ? [this.offsetWidth, this.offsetHeight][i] : this[['naturalWidth', 'naturalHeight'][i]];
+  }
+  decode() { return this.ready ?? Promise.resolve(); }
+  /** Resolves when the picture or video is there; rejects when it cannot be read. */
+  async there() {
+    const src = String((this.localName === 'image' ? this.getAttribute('href') ?? this.getAttribute('xlink:href') ?? this.el?.p.xlinkHref : this.src) || '');
+    await arrive(src);
+    if (this.localName === 'video' ? media(fileOf(src, page.dir))?.w : new Frame(1, 1, 1, page.dir).pixels(src)) return;
+    throw new Error(`There is no picture at ${src.slice(0, 100)}`);
+  }
+  /* videos: they stand where the film wants them */
+  get duration() { return this.localName === 'video' ? media(fileOf(this.src, page.dir))?.seconds ?? NaN : lacks(`<${this.localName}>.duration`); }
+  get videoWidth() { return this.localName === 'video' ? media(fileOf(this.src, page.dir))?.w ?? 0 : lacks(`<${this.localName}>.videoWidth`); }
+  get videoHeight() { return this.localName === 'video' ? media(fileOf(this.src, page.dir))?.h ?? 0 : lacks(`<${this.localName}>.videoHeight`); }
+  get currentTime() { return this.localName === 'video' ? Number(this.el?.p['data-at'] ?? 0) : lacks(`<${this.localName}>.currentTime`); }
+  getContext(kind) {
+    if (this.localName !== 'canvas' || this.el || kind !== '2d') lacks(`<${this.localName}>.getContext(${kind ? `'${kind}'` : ''})`);
+    return measurer();
+  }
+}
+const DRAWN = new Set('svg g path rect circle ellipse line polyline polygon text tspan image use defs clipPath mask linearGradient radialGradient stop pattern filter symbol marker foreignObject textPath'.split(' '));
+let frame_ = null;
+const beside = (e, by, list) => {
+  const all = e.parentNode?.[list] || [], i = all.indexOf(e.me);
+  return i < 0 ? null : all[i + by] ?? null;
+};
+/** Whether an element of a tree is the one that `e` stands for. */
+const is = (n, e) => (n.node ? n.node[OWN] === e[OWN] : n.at !== undefined && keyOf(n) === e.key);
+/** What an element of a page has besides, and what cannot be done here. Anything else a film may keep in it. */
+const GUARD = {
+  get: (e, k) => (k in e ? Reflect.get(e, k, e) : typeof k === 'symbol' || /^[_$]|^(then|toJSON)$/.test(k) ? undefined : /^on[a-z]+$/.test(k) ? e.on[k] ?? null : lacks(`<${e.localName}>.${k}`)),
+  set(e, k, v) {
+    if (k in e) {
+      if (Reflect.set(e, k, v, e)) return true;
+      return lacks(`setting <${e.localName}>.${String(k)}`);
+    }
+    if (typeof k === 'string' && /^on[a-z]+$/.test(k)) e.on[k] = v;
+    else if (/^(title|lang|dir|tabIndex|hidden|alt|crossOrigin|href|rel|type|media|draggable|loading|decoding|fetchPriority|referrerPolicy)$/.test(String(k))) e.setAttribute(k, v);
+    else if (typeof k === 'symbol' || /^[_$]/.test(k)) e[k] = v;
+    else lacks(`setting <${e.localName}>.${k}`);
+    return true;
+  },
+};
+/** A new element of a page. */
+export function element(tag) {
+  const e = new Element(String(tag)), me = new Proxy(e, GUARD);
+  e.me = me;
+  return me;
+}
+/** <html>, <head> or <body>. */
+export function rootElement(tag) {
+  const e = element(tag);
+  e[OWN].root = true;
+  e[OWN].kids = [];
+  return e;
+}
+/** What `e` is when it was made by hand: its name; '' for anything else. */
+export const handmade = (e) => (e?.[OWN] && !e[OWN].el ? e[OWN].localName : '');
+/** The style sheets that were put into the page by hand, and whether something else was left there to be seen. */
+export const leftIn = (roots) => {
+  const css = [], more = [];
+  const look = (e) => {
+    if (e instanceof Words) return;
+    const o = e[OWN];
+    if (o.localName === 'style') css.push(o.textContent);
+    else if (o.localName === 'link' && /stylesheet/.test(o.attrs.rel || '')) css.push(`@import url("${o.attrs.href}");`);
+    else if (!/^(meta|script|link|title|base)$/.test(o.localName)) more.push(o.localName);
+  };
+  for (const r of roots) for (const k of r[OWN].kids) look(k);
+  return {css: css.join('\n'), more};
+};
+
+/* ------------------------------------------------------------------------------------------------------------- measuring */
+
+let last = null;
+/** The page with everything in its place. */
+function laid(nodes, key) {
+  if (last?.key === key && last.changes === changes) return last;
+  const f = new Frame(page.width, page.height, 1, page.dir), placed = f.place(nodes(), page.css, page.faces()), of = new Map();
+  const key_ = (n) => (n.node ? n.node[OWN] : n.at === undefined ? null : keyOf(n));
+  for (const b of f.layout.boxes.values()) if (key_(b.n)) of.set(key_(b.n), {box: b});
+  const lines = (b) => {
+    for (const k of b.kids || []) if (k.kind === 'text') for (const r of k.rows || []) for (const [e, q] of f.spans(r)) {
+      const own = key_(e.n);
+      if (!own) continue;
+      const g = f.layout.room(e.s, layout(' ', f.layout.font(e.s))), y = k.Y + r.base - g.asc - e.pad[0] - q.raise + q.dy, had = of.get(own);
+      const now = [q.x0 + q.dx, y, q.x1 + q.dx, y + g.asc + g.desc + e.pad[0] + e.pad[1]];
+      if (!had) of.set(own, {line: now, up: b});
+      else if (had.line) had.line = [Math.min(had.line[0], now[0]), Math.min(had.line[1], now[1]), Math.max(had.line[2], now[2]), Math.max(had.line[3], now[3])];
+    }
+  };
+  lines(placed.top);
+  for (const b of f.layout.boxes.values()) lines(b);
+  return (last = {key, changes, f, of, nodes: placed.nodes, base: placed.base});
+}
+function pageOf(e) {
+  let top = e[OWN];
+  while (top.up) top = top.up[OWN];
+  return top.el ? laid(() => finished(tree), 'react') : top.root ? laid(() => top.kids.map(node), top.me) : null;
+}
+/** Where an element stands: {seen: the rectangle on the screen, w, h, left, top, inner, full()}. */
+function where(e) {
+  const p = pageOf(e), q = p?.of.get(e[OWN]) ?? p?.of.get(e.key);
+  if (!q) return null;
+  const {f} = p, matrix = (b) => {
+    const list = [];
+    for (let k = b; k; k = k.up) if (k.n) list.unshift(k);
+    return list.reduce((m, k) => f.moved(k, m, true), ID);
+  };
+  if (q.line) {
+    const [x, y, r, b] = q.line, hold = q.up.out ? q.up : q.up.hold || q.up;
+    return {seen: mapBox(matrix(q.up), q.line), w: r - x, h: b - y, left: x - hold.X, top: y - hold.Y};
+  }
+  const {box: b} = q, hold = b.hold || b, bd = hold.bd || [0, 0, 0, 0], inner = {w: b.w - b.bd[1] - b.bd[3], h: b.h - b.bd[0] - b.bd[2]};
+  return {box: b, seen: mapBox(matrix(b), [b.X, b.Y, b.X + b.w, b.Y + b.h]), w: b.w, h: b.h, left: b.X - hold.X - bd[3], top: b.Y - hold.Y - bd[0], inner, full: () => {
+    // how far what is in it reaches, with its own padding at the end
+    const x0 = b.X + b.bd[3], y0 = b.Y + b.bd[0], rtl = b.s.direction === 'rtl';
+    let [w, h] = [inner.w, inner.h];
+    const rolls = /hidden|auto|scroll/.test(`${b.css.overflowX || ''}${b.css.overflowY || ''}`); // only then its own padding follows the end
+    const reach = (k) => {
+      if (k.mark) return;
+      if (k.kind === 'text') {
+        for (const r of k.rows || []) add(k.X + r.x, k.Y + r.y, k.X + r.x + r.w, k.Y + r.y + r.h, true);
+        return;
+      }
+      add(k.X - k.mg[3], k.Y - k.mg[0], k.X + k.w + k.mg[1], k.Y + k.h + k.mg[2], true);
+      if (!/hidden|clip|auto|scroll/.test(`${k.css.overflowX || ''}${k.css.overflowY || ''}`)) for (const c of [...k.kids, ...(k.out || [])]) reach(c);
+    }, add = (x, y, r, o, pad) => {
+      const more = pad && rolls;
+      w = Math.max(w, rtl ? b.X + b.w - b.bd[1] - x + (more ? b.pd[3] : 0) : r - x0 + (more ? b.pd[1] : 0));
+      h = Math.max(h, o - y0 + (more ? b.pd[2] : 0));
+    };
+    for (const k of [...b.kids, ...(b.out || [])]) reach(k);
+    return [w, h];
+  }};
+}
+/** An element of a drawing as it is styled: [frame, element, its style]. */
+function drawn(e) {
+  const p = pageOf(e);
+  let out = null;
+  const look = (n, s) => {
+    if (out || typeof n === 'string') return;
+    const own = p.f.layout.boxes.get(n)?.s ?? p.f.style(n.p, s);
+    if (is(n, e)) out = [p.f, n, own];
+    else for (const c of n.c) look(c, own);
+  };
+  for (const n of p?.nodes || []) look(n, p.base);
+  if (!out && !p) {
+    const f = new Frame(page.width, page.height, 1, page.dir), n = e.node();
+    out = [f, n, f.style(n.p, {})];
+  }
+  return out || lacks(`measuring <${e.localName}>`);
+}
+function outline(e) {
+  const [f, n] = drawn(e);
+  return flatten(f.ops(n, {box: {w: page.width, h: page.height}}), ID, new Poly(), 0.01, 0);
+}
+/** The part of a canvas that measures text. */
+function measurer() {
+  const own = {font: '10px sans-serif', letterSpacing: '0px', wordSpacing: '0px', textAlign: 'start', textBaseline: 'alphabetic', direction: 'ltr', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', measureText(text) {
+    const s = longhands({font: this.font}), size = len(s.fontSize, 16, 16) ?? 10, letters = len(this.letterSpacing, size, size) || 0, words = len(this.wordSpacing, size, size) || 0, rtl = this.direction === 'rtl';
+    const say = String(text).replace(/\s/g, ' '), gaps = (words * (say.match(/ /g) || []).length) || 0;
+    // Chrome measures the pixels that every sign takes, one after the other: a row counts from a tenth of it on, and an installed font has whole rows
+    let b = [0, 0, 0, 0], shift = 0;
+    const each = (ops, x, y, font) => {
+      const p = flatten(ops, [1, 0, 0, 1, -x, -y], new Poly(), 0.02), q = p.n ? [Infinity, Infinity, -Infinity, -Infinity] : [0, 0, 0, 0];
+      for (let i = 0; i < p.n; i++) q[0] = Math.min(q[0], p.x[i]), q[1] = Math.min(q[1], p.y[i]), q[2] = Math.max(q[2], p.x[i]), q[3] = Math.max(q[3], p.y[i]);
+      const least = font.system ? 0.5 : 0.1, r = p.n ? [Math.floor(q[0] - 0.26) + x + shift, Math.floor(q[1] + least) + y, Math.ceil(q[2] + 0.26) + x + shift, Math.ceil(q[3] - least) + y] : [x + shift, y, x + shift, y];
+      if (b[0] === b[2] || b[1] === b[3]) b = r;
+      else if (p.n) b = [Math.min(b[0], r[0]), Math.min(b[1], r[1]), Math.max(b[2], r[2]), Math.max(b[3], r[3])];
+      if (!p.n) shift += words;
+    };
+    // unlike a page, a canvas sets a line word by word, unless it is told to take care
+    const L = layout(say, {family: s.fontFamily, weight: s.fontWeight, italic: /italic|oblique/.test(s.fontStyle), size, spacing: letters, rtl, ...tune({fontKerning: this.fontKerning, fontStretch: this.fontStretch, fontVariantCaps: this.fontVariantCaps}, letters), apart: this.fontKerning === 'auto' && !/^(optimizeLegibility|geometricPrecision)$/i.test(this.textRendering), each});
+    const width = L.width + gaps, from = this.textAlign === 'center' ? -width / 2 : this.textAlign === 'right' || (this.textAlign === 'end') !== rtl && /^(start|end)$/.test(this.textAlign) ? -width : 0, up = Math.round(L.ascent), down = Math.round(L.descent);
+    return {width, actualBoundingBoxLeft: -b[0] - from, actualBoundingBoxRight: b[2] + from, actualBoundingBoxAscent: -b[1], actualBoundingBoxDescent: b[3], fontBoundingBoxAscent: up, fontBoundingBoxDescent: down, emHeightAscent: up, emHeightDescent: down, alphabeticBaseline: 0};
+  }};
+  return new Proxy(own, {get: (o, k) => (k in o || typeof k === 'symbol' ? o[k] : lacks(`canvas.${k}`)), set: (o, k, v) => (k in o && !(k === 'textBaseline' && v !== 'alphabetic') ? ((o[k] = v), true) : lacks(`canvas.${String(k)}`))});
+}

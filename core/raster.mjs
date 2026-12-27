@@ -2,7 +2,7 @@
  *  tile. Coverage is exact area, so there is no limit on points, contours or holes. */
 export const TW = 32, TH = 16;
 export const OP = {FILL: 1, FULL: 2, MASK1: 3, CLIP: 4, PUSH: 5, POP: 6, POPMASK: 7, ZERO: 8};
-const PAINT = 16, FULL = 1, PART = 2, DEPTH = 12;
+const PAINT = 16, FULL = 1, PART = 2, DEPTH = 200;
 
 /** Edges are kept in thousandths of a pixel from the corner of their tile: five 16-bit numbers. */
 const EDGE = 1000;

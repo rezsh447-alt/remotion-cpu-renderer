@@ -140,13 +140,29 @@ const line = (v) => {
 const TWO = {Inline: ['Left', 'Right'], Block: ['Top', 'Bottom']};
 const PLACE = {placeItems: ['alignItems', 'justifyItems'], placeContent: ['alignContent', 'justifyContent'], placeSelf: ['alignSelf', 'justifySelf']};
 const SIZE = {inlineSize: 'width', blockSize: 'height', minInlineSize: 'minWidth', maxInlineSize: 'maxWidth', minBlockSize: 'minHeight', maxBlockSize: 'maxHeight'};
+const RULES = /^(none|underline|overline|line-through|blink)$/, WAYS = /^(solid|double|dotted|dashed|wavy)$/;
 const REPEAT = /^(repeat|no-repeat|repeat-x|repeat-y|space|round)$/, BOX = /^(border|padding|content)-box$|^text$/;
+
+const EACH = (name, tail) => SIDES.map((s) => `${name}${s}${tail}`), ROUND = CORNERS.map((c) => `border${c}Radius`), BIG = ['width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight', 'fontSize', 'rowGap', 'columnGap', 'flexBasis', 'outlineWidth', 'perspective', ...EACH('padding', ''), ...EACH('border', 'Width'), ...ROUND];
+/** What has to be a length, and what may not be below nothing. A browser leaves out a line of CSS that says otherwise. */
+const LENGTHS = new Set([...BIG, 'top', 'right', 'bottom', 'left', ...EACH('margin', ''), 'letterSpacing', 'wordSpacing', 'textIndent', 'outlineOffset']), ABOVE = new Set([...BIG, 'flexGrow', 'flexShrink', 'lineHeight']);
+const below = (v) => (typeof v === 'number' ? v < 0 : typeof v === 'string' && /^-[\d.]*[1-9]/.test(v)), bare = (v) => typeof v === 'string' && /^[-+]?[\d.]+(e[-+]?\d+)?$/i.test(v) && Number(v) !== 0;
+const wrong = (k, v) => (below(v) && ABOVE.has(k)) || (bare(v) && LENGTHS.has(k)) || (typeof v === 'number' && !Number.isFinite(v));
+/** Names from before a property was settled that mean the same: WebkitClipPath. */
+const OLD = /^Webkit(ClipPath|Filter|Transform\w*|BoxShadow|BoxSizing|Border(?:Top|Bottom)?(?:Left|Right)?Radius|Flex\w*|Align\w+|Justify\w+|Order|Background(?:Size|Origin|Clip)|Opacity|Perspective\w*|BackfaceVisibility)$/;
+export const today = (k) => {
+  const m = k.charCodeAt(0) === 87 && k.match(OLD);
+  return m ? m[1][0].toLowerCase() + m[1].slice(1) : k;
+};
 
 function put(out, k, v, rtl) {
   const set = (q, x) => {
+    if (typeof x === 'number' ? !(x >= 0 && x < Infinity) && wrong(q, x) : typeof x === 'string' && x.charCodeAt(0) < 58 && wrong(q, x)) return;
     delete out[q]; // the last one that is said stands last
     out[q] = x;
   };
+  // one wrong length spoils the whole line
+  if ((typeof v === 'string' ? v.charCodeAt(0) < 58 : v < 0) && /^(padding|border|gap|gridGap|flex)/.test(k) && (typeof v === 'string' ? split(v.replace(/\//g, ' ')) : [v]).some((q) => below(q) || (k !== 'flex' && !/Color$|^flex/.test(k) && bare(q)))) return undefined;
   const sides = (name, tail, list) => SIDES.forEach((s, i) => set(name ? `${name}${s}${tail}` : s.toLowerCase(), list[i]));
   const side = (s) => (s === 'InlineStart' ? (rtl ? 'Right' : 'Left') : s === 'InlineEnd' ? (rtl ? 'Left' : 'Right') : s === 'BlockStart' ? 'Top' : 'Bottom');
   let m;
@@ -232,17 +248,24 @@ function put(out, k, v, rtl) {
     set('backgroundRepeat', again.join(', '));
     return set('backgroundClip', clip.join(', '));
   }
-  if (k === 'WebkitBackgroundClip') return set('backgroundClip', v);
   if (k === 'font') {
     const a = split(String(v).replace(/\s*\/\s*/g, '/')), i = a.findIndex((q) => /^[\d.]+(px|em|rem|%|pt|vw|vh)/.test(q));
     if (i < 0) return undefined;
     const [sz, lh] = a[i].split('/');
-    for (const q of a.slice(0, i)) if (/^(bold|bolder|lighter|\d+)$/.test(q)) set('fontWeight', q); else if (/^(italic|oblique)$/.test(q)) set('fontStyle', q);
+    for (const q of a.slice(0, i)) if (/^(bold|bolder|lighter|\d+)$/.test(q)) set('fontWeight', q); else if (/^(italic|oblique)$/.test(q)) set('fontStyle', q); else if (/(condensed|expanded)$/.test(q)) set('fontStretch', q); else if (q === 'small-caps') set('fontVariant', q);
     set('fontSize', sz);
     if (lh) set('lineHeight', lh);
     return set('fontFamily', a.slice(i + 1).join(' '));
   }
-  if (k === 'textDecorationLine') return set('textDecoration', v);
+  if (k === 'textWrap') return split(v).forEach((q) => set(/^(wrap|nowrap)$/.test(q) ? 'textWrapMode' : 'textWrapStyle', q));
+  if (k === 'wordWrap') return set('overflowWrap', v);
+  if (k === 'textDecoration' || k === 'WebkitTextDecoration') {
+    const a = split(v), lines = a.filter((q) => RULES.test(q)), style = a.find((q) => WAYS.test(q)), wide = a.find((q) => /^(auto|from-font)$/.test(q) || isLen(q));
+    set('textDecorationLine', lines.join(' ') || 'none');
+    set('textDecorationStyle', style ?? 'solid');
+    set('textDecorationThickness', wide ?? 'auto');
+    return set('textDecorationColor', a.find((q) => !RULES.test(q) && q !== style && q !== wide) ?? 'currentcolor');
+  }
   return set(k, v);
 }
 /** A style object with nothing but long names, later ones over earlier ones. */
@@ -250,7 +273,13 @@ export function longhands(...styles) {
   const out = {};
   let rtl = false;
   for (const s of styles) if (s && s.direction) rtl = s.direction === 'rtl';
-  for (const s of styles) for (const k in s) if (s[k] !== undefined && s[k] !== null && s[k] !== false) put(out, k, simplify(s[k]), rtl);
+  for (const s of styles) for (const k in s) {
+    const v = s[k];
+    if (v === undefined || v === null || v === false) continue;
+    const x = simplify(v), name = today(k);
+    // a sum may come out below nothing: then it is nothing
+    put(out, name, x !== v && below(x) && ABOVE.has(name) ? 0 : x, rtl);
+  }
   return out;
 }
 

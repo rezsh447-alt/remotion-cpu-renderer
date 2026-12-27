@@ -1,6 +1,7 @@
 /** Style sheets: reads CSS, finds the rules of every element, and writes what they say into the element's own style.
  *  Knows layers, nesting, custom properties, @media, @supports and @property, which is what Tailwind is made of. */
 import {Cache} from './cache.mjs';
+import {rule} from './fonts.mjs';
 import {len, split} from './values.mjs';
 
 /** `background-color` as React writes it. */
@@ -185,7 +186,7 @@ const NEVER = new Set(['hover', 'active', 'focus', 'focus-visible', 'focus-withi
 export class Sheet {
   /** `text`: the whole CSS; `w`, `h`: the size of the picture, for @media. */
   constructor(text, w, h, warn = () => {}) {
-    Object.assign(this, {w, h, warn, rules: [], layers: new Map(), props: new Map(), by: {class: new Map(), id: new Map(), tag: new Map(), any: []}, sums: new Map()});
+    Object.assign(this, {w, h, warn, rules: [], faces: [], layers: new Map(), props: new Map(), by: {class: new Map(), id: new Map(), tag: new Map(), any: []}, sums: new Map()});
     this.read(text.replace(/\/\*[\s\S]*?\*\//g, ''), '', '');
     const order = [...this.layers.keys()];
     // a layer's own rules come after those of the layers inside it; rules without a layer come last
@@ -219,7 +220,6 @@ export class Sheet {
         if (head[0] === '@') {
           const m = head.match(/^@layer\s+(.*)$/s);
           if (m) m[1].split(',').forEach((k) => this.layer((layer ? `${layer}.` : '') + k.trim()));
-          else if (/^@import\s+.*(https?:)?\/\//.test(head)) this.warn(`${head.slice(0, 90)}: nothing is loaded from the network`);
           continue;
         }
         const i = head.indexOf(':');
@@ -242,12 +242,16 @@ export class Sheet {
         const d = Object.fromEntries(statements(body).map(([q]) => [q.slice(0, q.indexOf(':')).trim(), q.slice(q.indexOf(':') + 1).trim()]));
         this.props.set(rest.trim(), {inherits: d.inherits !== 'false', initial: d['initial-value']});
       } else if (name === 'font-face') {
-        const f = body.match(/font-family\s*:\s*([^;]+)/);
-        this.warn(`@font-face ${f ? f[1].trim() : ''} is not read: import the font from @fontsource`);
+        const d = Object.fromEntries(statements(body).map(([q]) => [q.slice(0, q.indexOf(':')).trim().toLowerCase(), q.slice(q.indexOf(':') + 1).trim()]));
+        if (d['font-family'] && d.src) this.faces.push({family: d['font-family'], src: d.src, weight: d['font-weight'], style: d['font-style'], stretch: d['font-stretch'], range: d['unicode-range'], up: d['ascent-override'], down: d['descent-override'], between: d['line-gap-override'], grow: d['size-adjust']});
       } else if (name === 'container') this.warn('@container is not read');
       else if (name === 'scope' || name === 'starting-style') this.warn(`@${name} is not read`);
     }
     flush();
+  }
+  /** The fonts that the sheet brings, as text.mjs wants them. */
+  fonts(publicDir) {
+    return (this.brought ??= this.faces.map((f) => rule(f, publicDir)));
   }
   rule(text, decls, layer) {
     for (const sel of selectors(text)) {
@@ -408,7 +412,7 @@ export class Sheet {
       delete q.content;
       c[el === 'before' ? 'unshift' : 'push']({t: 'span', p: {style: q}, c: words ? [words] : []});
     }
-    return {t: n.t, p: Object.keys(css).length || n.p.style ? {...n.p, style: css} : n.p, c};
+    return {t: n.t, p: Object.keys(css).length || n.p.style ? {...n.p, style: css} : n.p, c, node: n.node, at: n.at};
   }
   /** The tree with every style in place, and the styles of <html> and <body>, which the rest inherits from. */
   apply(nodes) {
@@ -422,6 +426,20 @@ export class Sheet {
 }
 const sibling = (e, i) => record(e.all[i], e.up, i, e.all, e.drawing);
 const record = (n, up, at, all, drawing = false) => ({n, up, at, all, drawing, classes: typeof n.p.className === 'string' ? n.p.className.split(/\s+/).filter(Boolean) : []});
+
+let plain = null;
+/** The elements among `nodes` and all that is in them that a selector means, in the order in which they stand there. */
+export function find(nodes, text) {
+  plain ??= new Sheet('', 1, 1, () => {});
+  const list = selectors(text), out = [], look = (e) => {
+    if (list.some((s) => plain.match(s, e))) out.push(e.n);
+    const kids = e.n.c.filter((c) => typeof c !== 'string');
+    kids.forEach((q, i) => look(record(q, e, i, kids)));
+  };
+  const all = nodes.filter((n) => typeof n !== 'string');
+  all.forEach((n, i) => look(record(n, null, i, all)));
+  return out;
+}
 
 const sheets = new Cache(8);
 /** The style sheet of a text, read once. What it cannot do is said every time. */

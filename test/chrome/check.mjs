@@ -7,7 +7,7 @@ import {createRequire} from 'node:module';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {bundle, CACHE, composition, HOME} from '../../core/bundle.mjs';
-import {png} from '../../core/png.mjs';
+import {encode} from '../../core/image.mjs';
 import {Studio} from '../../core/render.mjs';
 import {clips} from '../clips.mjs';
 
@@ -32,7 +32,7 @@ const {spawnSync} = await import('node:child_process'), studio = new Studio({wor
 const raw = (f) => spawnSync('ffmpeg', ['-v', 'error', '-i', f, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], {maxBuffer: 1 << 28}).stdout;
 const rows = [];
 for (const r of await studio.stills(program, pages, {dither: 0})) {
-  fs.writeFileSync(path.join(dir, `ours_${r.frame}.png`), png(r.rgb, r.width, r.height));
+  fs.writeFileSync(path.join(dir, `ours_${r.frame}.png`), await encode('png', {data: Buffer.concat(Array.from({length: r.height}, (_, y) => [Buffer.alloc(1), r.data.subarray(3 * r.width * y, 3 * r.width * (y + 1))]).flat()), depth: 3, width: r.width, height: r.height}));
   for (const w of r.warnings) console.log(`page ${r.frame}: ${w}`);
   const them = raw(path.join(dir, `chrome_${r.frame}.png`));
   cells.slice(r.frame * PER, (r.frame + 1) * PER).forEach(([cell], i) => {
@@ -41,13 +41,13 @@ for (const r of await studio.stills(program, pages, {dither: 0})) {
     let sum = 0, far = 0;
     const x1 = Math.min(1920, x0 + W), y1 = Math.min(1080, y0 + H), at = (p, x, y, c) => p[(y * 1920 + x) * 3 + c], light = (p, x, y) => (at(p, x, y, 0) + at(p, x, y, 1) + at(p, x, y, 2)) / 3;
     for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
-      const d = Math.abs(light(r.rgb, x, y) - light(them, x, y));
+      const d = Math.abs(light(r.data, x, y) - light(them, x, y));
       sum += d;
       if (d > 64) far++;
     }
     for (let y = y0; y + 4 <= y1; y += 4) for (let x = x0; x + 4 <= x1; x += 4) for (let c = 0; c < 3; c++) {
       let d = 0;
-      for (let v = 0; v < 4; v++) for (let u = 0; u < 4; u++) d += at(r.rgb, x + u, y + v, c) - at(them, x + u, y + v, c);
+      for (let v = 0; v < 4; v++) for (let u = 0; u < 4; u++) d += at(r.data, x + u, y + v, c) - at(them, x + u, y + v, c);
       if (Math.abs(d) > 16 * 28) {
         far += 16;
         break;

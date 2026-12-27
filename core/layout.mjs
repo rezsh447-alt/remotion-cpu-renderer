@@ -4,7 +4,7 @@
  *
  *  A box: {n: element, css: its style in long names, s: its inherited style, kind, kids, X, Y, w, h: the border box,
  *  bd, pd: border and padding [top, right, bottom, left]}. */
-import {inOrder, layout as shape} from './text.mjs';
+import {inOrder, layout as shape, tune} from './text.mjs';
 import {len, longhands, split} from './values.mjs';
 
 const T = 0, R = 1, B = 2, L = 3, SIDES = ['Top', 'Right', 'Bottom', 'Left'];
@@ -12,13 +12,19 @@ const INLINE = new Set('span a b strong i em small big code label u s sub sup ma
 /** Elements with a picture of their own. */
 export const REPLACED = new Set(['img', 'svg', 'video', 'canvas']);
 const SKIP = new Set(['style', 'script', 'title', 'meta', 'link', 'head', 'template', 'audio', 'source', 'track', 'noscript', 'defs', 'desc', 'metadata', 'composition', 'wbr']);
-const gap = (v) => ({marginTop: v, marginBottom: v}), head = (size, v) => ({fontSize: size, fontWeight: 700, ...gap(v)}), bold = {fontWeight: 700}, mono = {fontFamily: 'monospace'};
+const gap = (v) => ({marginTop: v, marginBottom: v}), head = (size, v) => ({fontSize: size, fontWeight: 700, ...gap(v)}), bold = {fontWeight: 'bolder'}, mono = {fontFamily: 'monospace'};
 /** What a browser does to elements without being told. */
 const USUAL = {p: gap('1em'), h1: head('2em', '0.67em'), h2: head('1.5em', '0.83em'), h3: head('1.17em', '1em'), h4: head('1em', '1.33em'), h5: head('0.83em', '1.67em'), h6: head('0.67em', '2.33em'),
   ul: {...gap('1em'), paddingLeft: 40}, ol: {...gap('1em'), paddingLeft: 40}, dl: gap('1em'), dd: {marginLeft: 40}, figure: {...gap('1em'), marginLeft: 40, marginRight: 40}, blockquote: {...gap('1em'), marginLeft: 40, marginRight: 40},
   pre: {...gap('1em'), whiteSpace: 'pre', ...mono}, hr: {...gap('0.5em'), borderTopWidth: 1, borderTopStyle: 'solid', borderTopColor: '#808080'}, b: bold, strong: bold, small: {fontSize: '0.8333em'}, code: mono, kbd: mono, samp: mono, tt: mono,
-  mark: {backgroundColor: '#ff0', color: '#000'}, sub: {fontSize: '0.8333em', verticalAlign: 'sub'}, sup: {fontSize: '0.8333em', verticalAlign: 'super'}, button: {textAlign: 'center'}, center: {textAlign: 'center'}, i: {fontStyle: 'italic'}, u: {textDecoration: 'underline'}, ins: {textDecoration: 'underline'}, s: {textDecoration: 'line-through'}, del: {textDecoration: 'line-through'}, em: {fontStyle: 'italic'}, cite: {fontStyle: 'italic'}, th: {...bold, textAlign: 'center'}};
+  mark: {backgroundColor: '#ff0', color: '#000'}, sub: {fontSize: '0.8333em', verticalAlign: 'sub'}, sup: {fontSize: '0.8333em', verticalAlign: 'super'}, button: {textAlign: 'center'}, center: {textAlign: 'center'}, i: {fontStyle: 'italic'}, u: {textDecoration: 'underline'}, ins: {textDecoration: 'underline'}, s: {textDecoration: 'line-through'}, del: {textDecoration: 'line-through'}, em: {fontStyle: 'italic'}, cite: {fontStyle: 'italic'}, th: {fontWeight: 700, textAlign: 'center'}};
 
+/** The signs of a text as a reader counts them. */
+const SIGNS = new Intl.Segmenter();
+/** True for text that does not go on in a next line by itself. */
+const whole = (s) => /^(nowrap|pre)$/.test(s.whiteSpace || '') || s.textWrapMode === 'nowrap';
+/** What makes an element in a line a box of its own. */
+const BOXED = ['boxShadow', 'outlineStyle', 'outline', 'borderImage'];
 const auto = (v) => v === undefined || v === 'auto' || v === 'normal', absolute = (css) => css.position === 'absolute' || css.position === 'fixed';
 const clips = (css) => (css.overflowX && css.overflowX !== 'visible') || (css.overflowY && css.overflowY !== 'visible');
 const set = (v) => v !== undefined && v !== 'none' && v !== 'normal' && v !== 'auto';
@@ -29,6 +35,9 @@ const holds = (css) => (css.position && css.position !== 'static') || ['transfor
 const sum = (a) => a.reduce((x, y) => x + y, 0);
 
 /** Layout of one tree. `f` is the Frame: it knows inherited styles, pictures and warnings. */
+/** A width or height that stands in the element itself: pixels without a unit, or a percentage. */
+const attr = (v) => (typeof v === 'string' && /^\s*[\d.]+(px)?\s*$/.test(v) ? parseFloat(v) : v);
+
 export class Layout {
   constructor(f) {
     this.f = f;
@@ -51,7 +60,7 @@ export class Layout {
 
   /** The box of element n. `hold`: the box that absolute boxes inside go by; `up`: the box around it. */
   box(n, s, hold, up, item) {
-    const p = n.p, own = {...longhands(USUAL[n.t], REPLACED.has(n.t) ? {width: p.width, height: p.height} : null, p.style)}, css = own;
+    const p = n.p, own = {...longhands(USUAL[n.t], REPLACED.has(n.t) ? {width: attr(p.width), height: attr(p.height)} : null, p.style)}, css = own;
     const b = {n, css, s: this.f.inherit(n, css, s), up, item, hold, kids: [], ids: this.f.ids};
     this.boxes.set(n, b);
     if (holds(css)) b.out = [];
@@ -130,15 +139,16 @@ export class Layout {
   /** The words, spaces and boxes of a run of text: what stands in its lines, in order. */
   gather(b) {
     const items = [], f = this.f;
-    let glue = false; // the next word begins right after the last one, without a place to break the line
+    let glue = false, no = 0; // the next word begins right after the last one, without a place to break the line; `no`: which piece of text a word is from
     const word = (w, s, within) => {
-      items.push({w, s, within, glue});
+      items.push({w, s, within, glue, no});
       glue = true;
     };
     const read = (list, within) => {
       for (const [c, s] of list) {
         if (typeof c === 'string') {
-          const ws = s.whiteSpace || 'normal', keep = ws === 'pre' || ws === 'pre-wrap' || ws === 'break-spaces', once = ws === 'nowrap' || ws === 'pre';
+          no++;
+          const ws = s.whiteSpace || 'normal', keep = ws === 'pre' || ws === 'pre-wrap' || ws === 'break-spaces', once = whole(s);
           let text = c;
           if (s.textTransform === 'uppercase') text = text.toUpperCase();
           else if (s.textTransform === 'lowercase') text = text.toLowerCase();
@@ -148,12 +158,12 @@ export class Layout {
             if (part === '\n' && (keep || ws === 'pre-line')) items.push({br: true, s, within}), (glue = false);
             else if (/^[^\S\u00a0]+$/.test(part)) {
               const last = items[items.length - 1];
-              if (keep) items.push({space: true, w: part.replace(/\t/g, '        '), keep, s, within, once});
-              else if (!last || !(last.space && !last.keep)) items.push({space: true, w: ' ', s, within, once});
+              if (keep) for (const q of part.split(/(\t)/)) q && items.push({space: true, w: q === '\t' ? ' ' : q, tab: q === '\t', keep, s, within, once, no});
+              else if (!last || !(last.space && !last.keep)) items.push({space: true, w: ' ', s, within, once, no});
               glue = once;
             } else {
               // a line may also break after a hyphen, and between the signs of Chinese and Japanese
-              const bits = once ? [part] : part.split(/(?<=[\p{L}\d]-)(?=\p{L})|(?<=[\u2e80-\u9fff\uff00-\uffef])(?=[\u3041-\u3096\u30a1-\u30fa\u3400-\u9fff])/u);
+              const bits = once ? [part] : s.wordBreak === 'keep-all' ? part.split(/(?<=[\p{L}\d]-)(?=\p{L})/u) : part.split(/(?<=[\p{L}\d]-)(?=\p{L})|(?<=[\u2e80-\u9fff\uff00-\uffef])(?=[\u3041-\u3096\u30a1-\u30fa\u3400-\u9fff])/u);
               bits.forEach((q, i) => {
                 if (i) glue = false;
                 word(q, s, within);
@@ -166,11 +176,13 @@ export class Layout {
           const st = c.p.style || {}, d = st.display ?? (c.t === 'button' ? 'inline-block' : 'inline');
           if (d === 'inline' && !REPLACED.has(c.t)) {
             const css = longhands(USUAL[c.t], st), own = f.inherit(c, css, s), e = {n: c, css, s: own}, from = items.length;
+            if (own.decor && own.decor !== s.decor) own.decor[own.decor.length - 1].e = e;
             if (set(css.filter) || set(css.clipPath) || set(css.mixBlendMode)) f.warn(`<${c.t}> in a line of text: its filter, clip and blending are left out (display: inline-block draws them)`);
             read(this.open(c.c.map((q) => [q, own])), [...within, e]);
             // its margins, borders and padding stand before its first and after its last word
             const mine = items.slice(from).filter((i) => i.w !== undefined || i.atom), size = this.size(own), v = (k) => len(css[k], 0, size) || 0;
             const thick = (q) => (css[`border${q}Style`] && css[`border${q}Style`] !== 'none' ? v(`border${q}Width`) : 0);
+            e.boxed = !!(own.decor && own.decor !== s.decor) || BOXED.some((k) => set(css[k])) || [css.backgroundColor, css.backgroundImage].some((q) => set(q) && q !== 'transparent') || ['Left', 'Right', 'Top', 'Bottom'].some((q) => v(`padding${q}`) || v(`margin${q}`) || thick(q)) || css.position === 'relative';
             Object.assign(e, {pad: [v('paddingTop') + thick('Top'), v('paddingBottom') + thick('Bottom')], mg: [v('marginLeft'), v('marginRight')]});
             if (mine.length) {
               const rtl = own.direction === 'rtl', a = mine[0], z = mine[mine.length - 1];
@@ -196,8 +208,8 @@ export class Layout {
     return len(s.fontSize, 16, 16) ?? 16;
   }
   font(s) {
-    const size = this.size(s);
-    return {family: s.fontFamily, weight: s.fontWeight, italic: /italic|oblique/.test(s.fontStyle), size, rtl: s.direction === 'rtl', spacing: len(s.letterSpacing, size, size) || 0, scale: this.f.scale};
+    const size = this.size(s), spacing = len(s.letterSpacing, size, size) || 0;
+    return {family: s.fontFamily, weight: s.fontWeight, italic: /italic|oblique/.test(s.fontStyle), size, rtl: s.direction === 'rtl', spacing, words: len(s.wordSpacing, size, size) || 0, scale: this.f.scale, ...tune(s, spacing)};
   }
   // a browser lays out in steps of 1/64 of a pixel: a width is rounded up to one, a margin or a place cut down
   wide(v) {
@@ -211,7 +223,16 @@ export class Layout {
   /** Room above and below the baseline: whole pixels of letters and a whole number of leading, as Chrome lays a line out. */
   room(s, g) {
     const one = this.f.scale, a = Math.round(g.ascent * one) / one, d = Math.round(g.descent * one) / one, v = s.lineHeight, size = this.size(s);
-    const h = v === undefined || v === 'normal' ? a + d : typeof v === 'number' || /^[\d.]+$/.test(v) ? v * size : len(v, size, size) ?? a + d, lead = Math.floor(((h - a - d) / 2) * one + 1e-3) / one;
+    if (v === undefined || v === 'normal') {
+      // as high as every font wants that has letters in it
+      let up = 0, down = 0;
+      for (const q of g.high) {
+        const [x, y, z] = [q.up, q.down, q.between].map((e) => Math.round(e * one)), lead = Math.floor(z / 2);
+        [up, down] = [Math.max(up, x + lead), Math.max(down, y + z - lead)];
+      }
+      return {up: up / one, down: down / one, asc: a, desc: d};
+    }
+    const h = typeof v === 'number' || /^[\d.]+$/.test(v) ? v * size : len(v, size, size) ?? a + d, lead = Math.floor(((h - a - d) / 2) * one + 1e-3) / one;
     return {up: a + lead, down: h - a - lead, asc: a, desc: d};
   }
   /** Shapes the words once. */
@@ -227,7 +248,9 @@ export class Layout {
         const size = this.size(i.s);
         for (const [k, e] of i.within.entries()) {
           const v = e.css.verticalAlign, around = this.size(k ? i.within[k - 1].s : b.s);
-          i.raise = (i.raise || 0) + (v === 'super' ? around / 3 + 1 : v === 'sub' ? -around / 5 - 1 : v === undefined || v === 'baseline' ? 0 : len(v, size, size) || 0);
+          i.raise = (i.raise || 0) + this.cut(v === 'super' ? around / 3 + 1 : v === 'sub' ? -around / 5 - 1 : v === undefined || v === 'baseline' ? 0 : len(v, size, size) || 0);
+          e.raise = i.raise;
+          if (e.boxed) i.seat = i.raise; // letters stand on whole pixels from the box round them on
           if (e.css.position === 'relative') i.dx = (i.dx || 0) + (len(e.css.left, 0, size) ?? -(len(e.css.right, 0, size) || 0)), (i.dy = (i.dy || 0) + (len(e.css.top, 0, size) ?? -(len(e.css.bottom, 0, size) || 0)));
           if (e.css.opacity !== undefined) i.alpha = (i.alpha ?? 1) * Math.min(1, Math.max(0, Number(e.css.opacity)));
         }
@@ -235,33 +258,105 @@ export class Layout {
     }
     return b.items;
   }
-  /** Breaks a run of text into lines of width W. Returns the height. */
-  lines(b, W) {
-    const items = this.shaped(b), up = b.up, limit = up && up.css.WebkitLineClamp && up.css.WebkitLineClamp !== 'none' ? Number(up.css.WebkitLineClamp) : 0;
-    let rows = [[]], row = rows[0], x = 0;
-    for (let a = 0; a < items.length; ) {
+  /** The signs of a word, and the parts of an item before and after the first `n` of them. */
+  signs(i) {
+    return [...SIGNS.segment(i.w)].map((q) => q.segment);
+  }
+  cutAt(i, n) {
+    const all = this.signs(i), make = (w, more) => {
+      const L = shape(w, this.font(i.s)), q = {...i, w, L, ...more};
+      return Object.assign(q, {width: this.wide(L.width) + this.cut(q.before || 0) + this.cut(q.after || 0)});
+    }, side = (k) => i.steps?.filter((q) => q[1] === k);
+    return [make(all.slice(0, n).join(''), {after: 0, tails: undefined, steps: side('before')}), make(all.slice(n).join(''), {before: 0, heads: undefined, glue: false, steps: side('after')})];
+  }
+  /** How many signs of a word have room in `W`. */
+  fits(i, W) {
+    const all = this.signs(i), font = this.font(i.s);
+    let lo = 0, hi = all.length;
+    while (lo < hi) {
+      const k = (lo + hi + 1) >> 1;
+      if (this.wide(shape(all.slice(0, k).join(''), font).width) + (i.before || 0) <= W + 0.5 / 64) lo = k;
+      else hi = k - 1;
+    }
+    return lo;
+  }
+  /** How far it is from `x` to the next one of the places that tabs go to, which are eight spaces apart. */
+  tab(i, x) {
+    const n = i.s.tabSize ?? i.s.MozTabSize ?? 8, size = this.size(i.s), stop = /[a-z]/.test(n) ? len(n, size, size) : Number(n) * this.wide(i.L.width);
+    if (!(stop > 0)) return 0;
+    // one that is closer than half a space is passed over
+    const far = stop - (x % stop);
+    return far < i.L.width / 2 ? far + stop : far;
+  }
+  /** What stands in each line of width W, the first of which is `first` narrower. */
+  rows(b, W, first) {
+    const queue = [...this.shaped(b)], rows = [[]];
+    let row = rows[0], x = first;
+    const next = () => (rows.push((row = [])), (x = 0));
+    for (let a = 0; a < queue.length; ) {
       // what may not be parted goes to the next line as a whole
       let z = a + 1;
-      while (z < items.length && items[z].glue && !items[z].space) z++;
-      const group = items.slice(a, z);
+      while (z < queue.length && queue[z].glue && !queue[z].space && !queue[a].tab) z++;
+      const group = queue.slice(a, z);
       a = z;
       for (const i of group) if (i.atom) this.atom(i, W);
-      const w = sum(group.map((i) => i.width)), [first] = group;
-      if (first.br) {
-        row.push(first);
-        rows.push((row = []));
-        x = 0;
+      const w = sum(group.map((i) => i.width)), [head] = group;
+      if (head.br) {
+        row.push(head);
+        next();
         continue;
       }
-      if (!first.space && !first.once && !first.mark && x + w > W + 0.5 / 64 && row.some((i) => i.w !== undefined || i.atom) && !/nowrap|^pre$/.test(first.s.whiteSpace || '')) {
-        rows.push((row = []));
-        x = 0;
+      if (head.tab) {
+        head.width = this.tab(head, x);
+        row.push(head);
+        x += head.width;
+        continue;
       }
-      if (first.space && !first.keep && !row.some((i) => !i.mark)) continue;
+      if (!head.space && !head.once && !head.mark && x + w > W + 0.5 / 64) {
+        const full = row.some((i) => i.w !== undefined || i.atom), any = head.s.wordBreak === 'break-all';
+        if (full && !any && !whole(head.s)) next();
+        if ((any || (x === 0 || !full) && w > W - x && (/^(anywhere|break-word)$/.test(head.s.overflowWrap) || head.s.wordBreak === 'break-word')) && group.some((i) => i.w !== undefined)) {
+          // a word that may break anywhere: as many of its signs as there is room for, but never none in a line of its own
+          let k = 0, at = x;
+          while (k < group.length - 1 && at + group[k].width <= W + 0.5 / 64) at += group[k++].width;
+          const i = group[k], n = i.w === undefined ? 0 : Math.max(this.fits(i, W - at), k || (full && any) ? 0 : 1), all = i.w === undefined ? 0 : this.signs(i).length;
+          if (k || n) {
+            const [p, q] = n && n < all ? this.cutAt(i, n) : n ? [i, null] : [null, i];
+            row.push(...group.slice(0, k), ...(p ? [p] : []));
+            const rest = [...(q ? [{...q, glue: false}] : []), ...group.slice(k + 1)];
+            if (rest.length) {
+              rest[0] = {...rest[0], glue: false};
+              queue.splice(a, 0, ...rest);
+              next();
+            } else x = at + (p ? p.width : 0);
+            continue;
+          }
+          next();
+          queue.splice(a, 0, ...group);
+          continue;
+        }
+      }
+      if (head.space && !head.keep && !row.some((i) => !i.mark)) continue;
       row.push(...group);
       x += w;
     }
     if (rows[rows.length - 1].length === 0 && rows.length > 1) rows.pop();
+    return rows;
+  }
+  /** Breaks a run of text into lines of width W. Returns the height. */
+  lines(b, W) {
+    const up = b.up, inset = len(b.s.textIndent, W, this.size(b.s)) || 0, limit = up && up.css.WebkitLineClamp && up.css.WebkitLineClamp !== 'none' ? Number(up.css.WebkitLineClamp) : 0;
+    let rows = this.rows(b, W, inset), row;
+    if (b.s.textWrapStyle === 'balance' && rows.length > 1 && rows.length <= 6 && !b.items.some((i) => i.br || i.atom)) {
+      // lines of about one length: the narrowest that are not more
+      let lo = W / rows.length / 2, hi = W;
+      while (hi - lo > 1 / 64) {
+        const k = (lo + hi) / 2, all = this.rows(b, k, inset);
+        if (all.length <= rows.length && !all.some((r) => sum(r.filter((i, j) => !(i.space && j === r.length - 1)).map((i) => i.width)) > k + 0.5 / 64)) hi = k;
+        else lo = k;
+      }
+      rows = this.rows(b, hi, inset);
+    }
     const more = limit && rows.length > limit;
     if (more) rows = rows.slice(0, limit);
     const own = this.room(b.s, shape(' ', this.font(b.s)));
@@ -274,12 +369,28 @@ export class Layout {
         for (const i of row) i.mark.still = {x: 0, y, w: W, h: 0, fx: b.s.direction === 'rtl' ? 1 : 0, fy: 0, of: b};
         continue;
       }
-      const dots = (more && k === rows.length - 1) || (up && up.css.textOverflow === 'ellipsis' && clips(up.css) && sum(row.map((i) => i.width)) > W + 0.5);
-      if (dots) row = this.shorten(row, W);
-      const plain = row.length > 1 && row.every((i) => i.w !== undefined && i.s === row[0].s && i.within === row[0].within && !i.before && !i.after);
+      const last = k === rows.length - 1 && !more, ends = last || row.some((i) => i.br), from0 = k ? 0 : inset;
+      const dots = (more && k === rows.length - 1) || (up && up.css.textOverflow === 'ellipsis' && clips(up.css) && sum(row.map((i) => i.width)) > W - from0 + 0.5);
+      if (dots) row = this.shorten(row, W - from0);
+      const rtl = b.s.direction === 'rtl', side = b.s.textAlign || 'start', tail = b.s.textAlignLast, al = ends && tail && tail !== 'auto' ? tail : side === 'justify' && ends && tail !== 'justify' ? 'start' : side;
+      let gap = 0;
+      if (al === 'justify' && !dots) {
+        // what is left of the line goes to its spaces
+        const blanks = sum(row.map((i) => (i.w === undefined || i.tab ? 0 : (i.w.match(/[ \u00a0]/g) || []).length))), left = W - from0 - sum(row.map((i) => i.width));
+        if (blanks && left > 0) {
+          gap = left / blanks;
+          row = row.map((i) => {
+            if (i.w === undefined || i.tab || !/[ \u00a0]/.test(i.w)) return i;
+            const font = this.font(i.s), L = shape(i.w, {...font, words: font.words + gap});
+            return {...i, L, width: L.width + this.cut(i.before || 0) + this.cut(i.after || 0)};
+          });
+        }
+      }
+      const plain = row.length > 1 && row.every((i) => i.w !== undefined && !i.tab && i.s === row[0].s && i.within === row[0].within && !i.before && !i.after);
       if (plain) {
-        const w = row.map((i) => i.w).join(''), g = shape(w, this.font(row[0].s));
-        row = [{...row[0], tails: row[row.length - 1].tails, space: false, w, L: g, width: this.wide(g.width)}];
+        const own = this.font(row[0].s), font = gap ? {...own, words: own.words + gap} : own, w = row.map((i) => i.w).join(''), g = shape(w, font);
+        const parts = row[0].s.decor && row[0].no !== row[row.length - 1].no ? row.reduce((a, i, j) => (j && i.no !== row[j - 1].no ? [...a, shape(row.slice(0, j).map((q) => q.w).join(''), font).width] : a), []) : null;
+        row = [{...row[0], tails: row[row.length - 1].tails, space: false, w, L: g, width: this.wide(g.width), parts}];
       }
       let {up: high, down: low} = own;
       const tall = [];
@@ -298,9 +409,8 @@ export class Layout {
       }
       for (const i of tall) if (i.high > high + low) i.atom.css.verticalAlign === 'top' ? (low = i.high - high) : (high = i.high - low);
       for (const i of tall) i.up = i.atom.css.verticalAlign === 'top' ? high : i.high - low;
-      const w = sum(row.map((i) => i.width)), rtl = b.s.direction === 'rtl', al = b.s.textAlign || 'start';
-      if (al === 'justify') this.f.warn('textAlign: justify is drawn as start');
-      const from = al === 'center' || al === '-webkit-center' ? this.cut(Math.max(0, W - w) / 2) : al === 'right' || (al === 'end') !== rtl && al !== 'left' && al !== 'right' ? W - w : 0;
+      const w = sum(row.map((i) => i.width)), free = W - from0 - w;
+      const from = (rtl ? 0 : from0) + (al === 'center' || al === '-webkit-center' ? this.cut(Math.max(0, free) / 2) : al === 'right' || (al === 'end') !== rtl && al !== 'left' && al !== 'right' ? free : 0);
       b.rows.push({row: inOrder(row.map((i) => (i.w === undefined && !i.space ? Object.assign(i, {p: {display: 'inline-block'}}) : Object.assign(i, {p: {}}))), rtl), x: from, y, base: y + high, h: high + low, w});
       y += high + low;
     }
@@ -405,16 +515,17 @@ export class Layout {
     };
     const kids = b.kids.filter((k) => !k.mark);
     if (b.kind === 'text') {
-      let x = 0, g = 0;
-      const once = /nowrap|^pre$/.test(b.s.whiteSpace || '');
+      let x = len(b.s.textIndent, 0, this.size(b.s)) || 0, g = 0;
+      const once = whole(b.s), any = b.s.overflowWrap === 'anywhere' || /^break-(all|word)$/.test(b.s.wordBreak);
       let space = 0;
       for (const i of this.shaped(b)) {
         if (i.atom) {
           const [p, q] = room(i.atom);
           i.width = q;
           g = p;
-        } else g = i.glue ? g + i.width : i.width;
-        if (i.br) {
+        } else g = any && i.w !== undefined && !i.space ? Math.max(...this.signs(i).map((q) => this.wide(shape(q, this.font(i.s)).width))) : i.glue ? g + i.width : i.width;
+        if (i.tab) x += this.tab(i, x);
+        else if (i.br) {
           hi = Math.max(hi, x);
           x = space = 0;
         } else if (i.space && !i.keep) space = x ? i.width : 0;

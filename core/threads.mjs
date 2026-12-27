@@ -11,10 +11,11 @@ export class Threads {
     this.rooms = [];
     this.id = 0;
   }
-  /** Resolves to {head, blob, warnings, sounds, ms}. Give `blob` back with `done(blob)` when it was sent. */
-  frame(message) {
+  /** Resolves to {head, blob, warnings, sounds, needs, ms}. Give `blob` back with `done(blob)` when it was sent. `begin` is what the frames of a
+   *  job have in common (see frame-worker.mjs): every thread gets it once. */
+  frame(begin, message) {
     return new Promise((resolve, reject) => {
-      this.waiting.push({id: this.id++, message, resolve, reject, tries: 0});
+      this.waiting.push({id: this.id++, begin, message, resolve, reject, tries: 0});
       this.feed();
     });
   }
@@ -47,7 +48,8 @@ export class Threads {
       if (!w || w.jobs.size > 1) return;
       const job = this.waiting.shift(), room = this.rooms.pop();
       w.jobs.set(job.id, job);
-      w.postMessage({id: job.id, room, ...job.message}, room ? [room] : []);
+      w.postMessage({id: job.id, room, begin: w.knows === job.begin ? null : job.begin, ...job.message}, room ? [room] : []);
+      w.knows = job.begin;
     }
   }
   start() {
@@ -57,8 +59,10 @@ export class Threads {
     w.on('message', (m) => {
       const job = w.jobs.get(m.id);
       w.jobs.delete(m.id);
-      if (m.error) job.reject(new Error(`Frame ${JSON.stringify(job.message.frame)}: ${m.error}`));
-      else job.resolve(m);
+      if (m.error) {
+        w.knows = null;
+        job.reject(Object.assign(new Error(`Frame ${job.message.frame}: ${m.error}`), {film: true}));
+      } else job.resolve(m);
       if (w.leaving && !w.jobs.size) this.end(w);
       this.feed();
     });
@@ -66,7 +70,7 @@ export class Threads {
       if (!this.all.delete(w)) return;
       for (const job of [...w.jobs.values()].reverse()) {
         if (job.tries++ < 1) this.waiting.unshift(job);
-        else job.reject(new Error(`Frame ${JSON.stringify(job.message.frame)}: its thread stopped twice (${e.message})`));
+        else job.reject(new Error(`Frame ${job.message.frame}: its thread stopped twice (${e.message})`));
       }
       this.feed();
     };

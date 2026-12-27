@@ -1,16 +1,17 @@
 {
   "name": "remotion-cpu-renderer",
-  "version": "0.1.0",
-  "description": "Renders Remotion compositions made of SVG and absolutely placed boxes on the processor, without a browser. Unofficial.",
+  "version": "0.2.0",
+  "description": "Renders Remotion compositions on the processor, without a browser: the same commands, options and kinds of files. Unofficial.",
   "type": "module",
   "license": "Apache-2.0",
   "bin": {"remotion-cpu-renderer": "bin/cli.mjs"},
-  "exports": {".": "./core/index.mjs"},
+  "types": "./core/index.d.ts",
+  "exports": {".": {"types": "./core/index.d.ts", "default": "./core/index.mjs"}},
   "files": ["bin", "core", "native/*.rs", "native/*.mjs", "NOTICE"],
   "engines": {"node": ">=22.15"},
   "scripts": {
     "build": "node native/build.mjs",
-    "example": "node bin/cli.mjs film Example out/example.mp4 --entry=example/index.tsx",
+    "example": "node bin/cli.mjs render example/index.tsx Example out/example.mp4",
     "test": "node --test --test-concurrency=1 \"test/*.test.mjs\""
   },
   "dependencies": {
@@ -21,7 +22,7 @@
     "harfbuzzjs": "^1.6.4"
   },
   "peerDependencies": {
-    "react": ">=19",
+    "react": ">=18",
     "remotion": ">=4"
   },
   "devDependencies": {

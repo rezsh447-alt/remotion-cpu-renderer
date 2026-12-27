@@ -1,0 +1,142 @@
+/** What a film's code finds in place of a browser's own names. Whatever would need a real page says so with an error; then Remotion
+ *  itself has to draw the film (see core/browser.mjs). Nothing of a browser is quietly missing. */
+import {element, inPage, leftIn, rootElement, words, world} from '../dom.mjs';
+import {Font, rule} from '../fonts.mjs';
+import {pcm} from '../media.mjs';
+import {Waiting} from '../remote.mjs';
+import {browser_, dir_, fetch_, view_} from './remotion.mjs';
+
+const nothing = () => {};
+export const requestAnimationFrame = (f) => setTimeout(() => f(performance.now()), 4), cancelAnimationFrame = (n) => clearTimeout(n);
+export const requestIdleCallback = (f) => setTimeout(() => f({didTimeout: false, timeRemaining: () => 10}), 1), cancelIdleCallback = (n) => clearTimeout(n);
+const listen = {addEventListener: nothing, removeEventListener: nothing, dispatchEvent: () => true}, place = new URL('http://localhost:3000/');
+const own = {...listen, fetch: fetch_, requestAnimationFrame, cancelAnimationFrame, requestIdleCallback, cancelIdleCallback, location: place, origin: place.origin, scrollX: 0, scrollY: 0, name: '', closed: false, isSecureContext: true, crossOriginIsolated: false,
+  get innerWidth() { return view_().width; }, get innerHeight() { return view_().height; }, get outerWidth() { return view_().width; }, get outerHeight() { return view_().height; }, get devicePixelRatio() { return view_().scale; }};
+/** Names that a browser's window has and Node does not. */
+const REAL = /^(matchMedia|getComputedStyle|getSelection|open|print|screen|history|customElements|visualViewport|speechSynthesis|localStorage|sessionStorage|indexedDB|caches|external|frames|chrome|safari|Audio|Option|XMLHttpRequest|DOM\w+|XML\w+|CSS\w*|HTML\w+|SVG\w+|Audio\w+|webkit\w+|Offline\w+|Offscreen\w+|Canvas\w+|WebGL\w+|GPU\w*|Image\w+|createImageBitmap|Path2D|Video\w+|Media\w+|\w+Observer|Element|Node|NodeFilter|NodeList|Range|Selection|Document\w*|ShadowRoot|Touch\w*|Pointer\w*|Mouse\w*|Keyboard\w*|UIEvent|CustomElement\w*|Animation\w*|KeyframeEffect)$/;
+const guard = (name, own) => new Proxy(own, {get: (o, k) => (k in o || typeof k === 'symbol' ? Reflect.get(o, k) : browser_(`${name}.${String(k)}`)), has: (o, k) => k in o || (typeof k === 'string' && browser_(`${name}.${k}`))});
+
+/* fonts that a film loads itself */
+const faces = new Set();
+export class FontFace {
+  constructor(family, source, d = {}) {
+    Object.assign(this, {family, source, weight: 'normal', style: 'normal', stretch: 'normal', unicodeRange: 'U+0-10FFFF', display: 'auto', featureSettings: 'normal', ascentOverride: 'normal', descentOverride: 'normal', lineGapOverride: 'normal', ...d, status: 'unloaded'});
+    this.loaded = new Promise((yes, no) => (this.end = [yes, no]));
+    this.loaded.catch(nothing);
+  }
+  get rule() {
+    return (this.made ??= rule({family: this.family, src: this.source, weight: this.weight, style: this.style, stretch: this.stretch, range: this.unicodeRange, up: this.ascentOverride, down: this.descentOverride, between: this.lineGapOverride}, dir_()));
+  }
+  load() {
+    if (this.status === 'unloaded') {
+      this.status = 'loading';
+      this.read().then(() => ((this.status = 'loaded'), this.end[0](this)), (e) => ((this.status = 'error'), this.end[1](e)));
+    }
+    return this.loaded;
+  }
+  async read() {
+    for (;;) try {
+      const f = new Font(this.rule.sources);
+      if (f.font) return;
+      throw new Error(`The font ${this.family} cannot be read: ${f.fault || 'no file of a kind that is known here'}`);
+    } catch (e) {
+      if (!(e instanceof Waiting)) throw e;
+      await e.ready;
+    }
+  }
+}
+const fonts = {...listen, status: 'loaded', add: (f) => (faces.add(f), fonts), delete: (f) => faces.delete(f), has: (f) => faces.has(f), clear: () => faces.clear(), forEach: (f) => faces.forEach((q) => f(q, q, fonts)), check: () => true,
+  keys: () => faces.values(), values: () => faces.values(), entries: () => faces.entries(), [Symbol.iterator]: () => faces.values(), get size() { return faces.size; },
+  get ready() { return Promise.allSettled([...faces].filter((f) => f.status !== 'unloaded').map((f) => f.loaded)).then(() => fonts); },
+  // the fonts of style sheets are read when their first letter is drawn
+  load: async (font) => {
+    const mine = [...faces].filter((f) => String(font).toLowerCase().includes(String(f.family).replace(/["']/g, '').toLowerCase()));
+    await Promise.all(mine.map((f) => f.load()));
+    return mine.length ? mine : [{family: String(font).replace(/^.*?[\d.]+\w+\s+/, ''), status: 'loaded'}];
+  }};
+
+const [html, head, body] = ['html', 'head', 'body'].map(rootElement);
+const create = (tag) => (/^(video|audio|iframe|object|embed)$/i.test(tag) ? browser_(`document.createElement('${tag}')`) : element(String(tag).toLowerCase()));
+export const document = guard('document', {...listen, hidden: false, visibilityState: 'visible', readyState: 'complete', URL: place.href, location: place, title: '', documentElement: html, head, body, fonts, activeElement: body, defaultView: null, nodeType: 9,
+  createElement: create, createElementNS: (_, tag) => element(tag), querySelectorAll: (q) => inPage(q, [html, head, body]), querySelector: (q) => inPage(q, [html, head, body])[0] ?? null, getElementById: (id) => inPage(`[id="${String(id).replace(/["\\]/g, '\\$&')}"]`, [body])[0] ?? null,
+  getElementsByTagName: (q) => inPage(q, [html, head, body]), getElementsByClassName: (q) => inPage(q.trim().split(/\s+/).map((c) => `.${c}`).join(''), [body]), createTextNode: words, createDocumentFragment: () => browser_('document.createDocumentFragment'), hasFocus: () => true});
+export const window = new Proxy(own, {
+  get: (o, k) => (k === 'window' || k === 'self' || k === 'globalThis' || k === 'top' || k === 'parent' ? window : k in MORE ? MORE[k] : k in o ? Reflect.get(o, k) : typeof k === 'string' && REAL.test(k) ? browser_(`window.${k}`) : globalThis[k]),
+  has: (o, k) => k in o || k in MORE || k in globalThis || (typeof k === 'string' && REAL.test(k)),
+});
+export const self = window, fetch = fetch_;
+const made = (name) => class {
+  constructor() {
+    browser_(name);
+  }
+};
+/** A picture that is loaded before it is shown. */
+export const Image = function (width, height) {
+  const e = element('img');
+  if (width !== undefined) e.width = width;
+  if (height !== undefined) e.height = height;
+  return e;
+};
+/** Tells the size of an element once: nothing resizes it behind the film's back. */
+export class ResizeObserver {
+  constructor(f) {
+    this.f = f;
+    this.on = new Set();
+  }
+  observe(target) {
+    this.on.add(target);
+    queueMicrotask(() => {
+      if (!this.on.has(target)) return;
+      const box = target.getBoundingClientRect(), inner = target.inner(), size = (w, h) => [{inlineSize: w, blockSize: h}];
+      this.f([{target, contentRect: inner, borderBoxSize: size(target.offsetWidth, target.offsetHeight), contentBoxSize: size(inner.width, inner.height), devicePixelContentBoxSize: size(Math.round(inner.width), Math.round(inner.height))}], this);
+    });
+  }
+  unobserve(target) { this.on.delete(target); }
+  disconnect() { this.on.clear(); }
+}
+const MORE = {document, FontFace, Image, ResizeObserver, AudioBuffer, get AudioContext() { return Sounds; }, get webkitAudioContext() { return Sounds; }, get OfflineAudioContext() { return Sounds; }};
+own.document = world.document = document;
+export const localStorage = guard('localStorage', {}), sessionStorage = guard('sessionStorage', {}), matchMedia = () => browser_('matchMedia'), getComputedStyle = () => browser_('getComputedStyle'), createImageBitmap = () => browser_('createImageBitmap');
+/** Sound as numbers from -1 to 1. */
+export class AudioBuffer {
+  constructor({length, numberOfChannels = 1, sampleRate, sides}) {
+    this.sides = sides || Array.from({length: numberOfChannels}, () => new Float32Array(length));
+    Object.assign(this, {length, numberOfChannels, sampleRate, duration: length / sampleRate});
+  }
+  getChannelData(n) { return this.sides[n]; }
+  copyFromChannel(to, n, at = 0) { to.set(this.sides[n].subarray(at, at + to.length)); }
+  copyToChannel(from, n, at = 0) { this.sides[n].set(from.subarray(0, this.length - at), at); }
+}
+/** The part of an AudioContext that reads sounds, for films that show how loud they are. */
+class Sounds {
+  constructor(o, _, rate) {
+    return new Proxy(this, {get: (q, k) => (k === 'sampleRate' ? rate || o?.sampleRate || 48000 : k === 'state' ? 'running' : k in q || typeof k === 'symbol' || k === 'then' ? Reflect.get(q, k) : browser_(`AudioContext.${k}`))});
+  }
+  async close() {}
+  async resume() {}
+  async suspend() {}
+  async decodeAudioData(data, yes, no) {
+    try {
+      const sampleRate = this.sampleRate, sides = await pcm(Buffer.from(data), sampleRate), all = new AudioBuffer({sampleRate, sides, length: sides[0].length, numberOfChannels: sides.length});
+      yes?.(all);
+      return all;
+    } catch (e) {
+      no?.(e);
+      throw e;
+    }
+  }
+}
+export const AudioContext = Sounds, OfflineAudioContext = Sounds, OffscreenCanvas = made('OffscreenCanvas'), Path2D = made('Path2D'), DOMParser = made('DOMParser'), DOMMatrix = made('DOMMatrix'),
+  XMLHttpRequest = made('XMLHttpRequest'), HTMLElement = made('HTMLElement'), Element = made('Element'), Node = made('Node'), IntersectionObserver = made('IntersectionObserver'), MutationObserver = made('MutationObserver'), ImageData = made('ImageData'),
+  VideoDecoder = made('VideoDecoder'), ImageDecoder = made('ImageDecoder'), AudioDecoder = made('AudioDecoder');
+/** What the film has put into its page beside React: its own fonts and style sheets. */
+export const page_ = {
+  fonts: () => [...faces].filter((f) => f.status === 'loaded').map((f) => f.rule),
+  left: () => {
+    const {css, more} = leftIn([head, body]);
+    if (more.length) try {
+      browser_(`<${more[0]}> in document.body`);
+    } catch { /* noted */ }
+    return css;
+  },
+};

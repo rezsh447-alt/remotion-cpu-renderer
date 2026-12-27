@@ -42,7 +42,7 @@ registerRoot(() => <>{Object.entries(cases).map(([id, it]) => <Composition key={
   <Composition id="Meta" component={() => null} width={64} height={64} fps={24} durationInFrames={1} calculateMetadata={async () => { const m = await getVideoMetadata(grey); return {width: 2 * m.width, durationInFrames: Math.round(m.durationInSeconds * 24)}; }} /></>);`);
 /** The grey of a place in some frames, as the number of the video's frame; -1 where there is nothing. */
 const seen = async (id, frames, x = 32) => (await studio.stills(await composition(id, {entry, publicDir}), frames, {dither: 0, background: '#ff0000'})).map((s) => {
-  const [r, g] = s.rgb.subarray((32 * 128 + x) * 3);
+  const [r, g] = s.data.subarray((32 * 128 + x) * 3);
   return r - g > 40 ? -1 : Math.round((g * 219) / 255 / 3);
 });
 const own = (f) => Math.floor((f / 24) * 30 + 1e-6);
@@ -74,7 +74,7 @@ test('the sound of a video and of its cut goes into the film', async () => {
   const a = await film(studio, 'Plain', path.join(dir, 'plain.mp4'), {entry, publicDir}), v = loud(a.file);
   assert.deepEqual([a.sound.map((f) => path.basename(f)), a.warnings], [['grey.mp4'], []]);
   assert.ok(v.slice(0, 7).every((q) => q < 0.01) && v.slice(9, 15).every((q) => Math.abs(q - 0.25) < 0.02), v.map((q) => q.toFixed(2)).join(' '));
-  const b = await film(studio, 'Plain', path.join(dir, 'part.mp4'), {entry, publicDir, from: 18, to: 36}), w = loud(b.file);
+  const b = await film(studio, 'Plain', path.join(dir, 'part.mp4'), {entry, publicDir, frameRange: [18, 35]}), w = loud(b.file);
   assert.ok(w[0] < 0.01 && w[4] > 0.24, w.map((q) => q.toFixed(2)).join(' '));
 });
 test('several sounds with their own volume and speed', async () => {

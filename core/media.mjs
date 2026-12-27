@@ -1,21 +1,48 @@
 /** What a video, sound or picture file holds, read once with ffprobe and remembered on the disk. */
-import {spawnSync} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {local, remote, unpacked} from './remote.mjs';
 
 const STORE = path.join(process.cwd(), 'node_modules', '.cache', 'remotion-cpu-renderer', 'media'), known = new Map();
 
-/** The file behind a `src`: staticFile(), an imported file, or a path. */
+/** The file behind a `src`: staticFile(), an imported file, an address in the network, a data: address, or a path. Throws a Waiting (see
+ *  remote.mjs) for what has still to come from the network. */
 export function fileOf(src, publicDir) {
   const s = String(src || '');
-  if (/^(https?:)?\/\//.test(s)) throw new Error(`${s.slice(0, 120)}: nothing is loaded from the network. Put the file into public/ and use staticFile()`);
-  if (s.startsWith('file:')) return fileURLToPath(s);
-  const name = s.replace(/^public:/, '').replace(/#.*$/, ''), file = path.resolve(publicDir, name);
+  if (remote(s)) return local(s.replace(/#.*$/, ''));
+  if (/^data:/i.test(s)) return unpacked(s);
+  if (s.startsWith('file:')) return fileURLToPath(s.replace(/[?#].*$/, ''));
+  let name = s.replace(/^public:/, '').replace(/#.*$/, '');
+  if (name.startsWith('/') && !fs.existsSync(name)) name = name.replace(/^\/(public\/)?/, '');
+  const file = path.resolve(publicDir, name);
   // staticFile() may have been given a name that is already encoded
   if (!fs.existsSync(file) && /%[0-9a-f]{2}/i.test(name)) return path.resolve(publicDir, decodeURIComponent(name));
   return file;
+}
+const heard = new Map();
+/** The bytes of a sound file as numbers from -1 to 1: one list for each of its sides (two at most), `rate` a second. */
+export function pcm(bytes, rate) {
+  const name = crypto.createHash('sha256').update(`${rate} `).update(bytes).digest('hex').slice(0, 24);
+  if (!heard.has(name)) heard.set(name, (async () => {
+    fs.mkdirSync(STORE, {recursive: true});
+    const file = path.join(STORE, `${name}.${process.pid}.${Math.random().toString(36).slice(2)}`);
+    fs.writeFileSync(file, bytes);
+    try {
+      const n = Math.min(2, Number(probe(['-select_streams', 'a:0', '-show_entries', 'stream=channels', '-of', 'csv=p=0', file])?.trim()) || 0);
+      if (!n) throw new DOMException('Unable to decode audio data', 'EncodingError');
+      const p = spawn('ffmpeg', ['-v', 'error', '-nostdin', '-i', file, '-map', '0:a:0', '-ac', String(n), '-ar', String(rate), '-f', 'f32le', '-'], {windowsHide: true, stdio: ['ignore', 'pipe', 'ignore']}), parts = [];
+      for await (const d of p.stdout) parts.push(d);
+      const all = Buffer.concat(parts), one = new Float32Array(all.buffer, all.byteOffset, all.length >> 2);
+      if (n === 1) return [one.slice()];
+      return Array.from({length: n}, (_, k) => Float32Array.from({length: Math.floor(one.length / n)}, (_, i) => one[i * n + k]));
+    } finally {
+      fs.rmSync(file, {force: true});
+    }
+  })());
+  return heard.get(name);
 }
 const probe = (args) => {
   const r = spawnSync('ffprobe', ['-v', 'error', ...args], {encoding: 'utf8', windowsHide: true, maxBuffer: 2 ** 29});
