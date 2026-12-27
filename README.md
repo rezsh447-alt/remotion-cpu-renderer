@@ -93,7 +93,8 @@ The sheets in [test/chrome](test/chrome) hold about 220 small cases that are dra
 - The edges of letters in fonts that are installed in Windows. Chrome hints them and may colour their edges (ClearType); here they are smooth.
   Widths and places are the same, except Cambria in small sizes. Fonts of apps from the Microsoft Store are not found.
 - Letters in a picture that is being enlarged or moved slide smoothly; in Chrome they jump from pixel to pixel.
-- Emoji in colour are drawn by Remotion's browser; PQ videos (HDR10) come out in slightly other tones.
+- Emoji in colour are drawn by Remotion's browser.
+- HDR videos in PQ (HDR10): Remotion 4 shows them without tone mapping, pale and grey; here they get the tones that HLG videos get in both.
 
 ## State
 

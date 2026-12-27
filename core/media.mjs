@@ -91,7 +91,7 @@ function read(file) {
   if (out.alpha && v.codec_name === 'vp9') out.decoder = 'libvpx-vp9';
   if (out.alpha && v.codec_name === 'vp8') out.decoder = 'libvpx';
   if (/^(smpte2084|arib-std-b67)$/.test(v.color_transfer || ''))
-    filters.unshift('zscale=t=linear:npl=100', 'format=gbrpf32le', 'zscale=p=bt709', 'tonemap=tonemap=hable:desat=0', 'zscale=t=bt709:m=bt709:r=tv', 'format=yuv420p');
+    filters.unshift('zscale=t=linear:npl=100', 'format=gbrpf32le', 'zscale=p=bt709', 'tonemap=tonemap=hable:desat=0', 'zscale=t=bt709:m=gbr:r=pc', 'format=gbrp');
   out.filter = filters.join(',');
   // a file that does not say how its colours were coded: a browser takes BT.709, Remotion's <OffthreadVideo> only for a large picture and
   // BT.601, FFmpeg's own choice, for a small one
