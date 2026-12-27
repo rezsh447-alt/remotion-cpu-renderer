@@ -1,0 +1,864 @@
+//! The drawing process: takes frames as tiles, edges, paints and filter steps (see core/svg.mjs) on stdin, draws them on all
+//! cores, answers on stdout and hands video frames to FFmpeg. Messages both ways: [u32 length][JSON][bytes].
+//! One file, no crates; native/build.mjs compiles it.
+//!
+//! open    start an encoder: file, w, h, fps, quality
+//! frame   draw a picture; `sink` is "video" (to the encoder) or "rgb" (returned); `sub`/`subs` average sub-frames
+//! close   finish the file; the encoder ends on its own, and the next one may be opened at once
+//! settle  wait until all files are finished; a file has its name only then, before it ends in .part
+//! status  nothing but the answer
+//!
+//! A tile of 32 x 16 pixels is drawn command by command, all its pixels at once, so that the processor's wide registers are
+//! used. Pictures are premultiplied and lie in one pool; offsets are in pixels.
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+const TW: usize = 32;
+const TH: usize = 16;
+const N: usize = TW * TH;
+const EDGE: f32 = 0.001;
+type P4 = [f32; 4];
+
+/* ------------------------------------------------------------------------------------------------ all cores at one job */
+
+type Job = *const (dyn Fn(usize) + Sync);
+struct Shared { state: Mutex<(u64, Option<Send_>, usize)>, go: Condvar, done: Condvar, next: AtomicUsize }
+#[derive(Clone, Copy)]
+struct Send_(Job, usize);
+unsafe impl Send for Send_ {}
+struct Crew { s: Arc<Shared>, n: usize }
+impl Crew {
+    fn new(n: usize) -> Crew {
+        let s = Arc::new(Shared { state: Mutex::new((0, None, 0)), go: Condvar::new(), done: Condvar::new(), next: AtomicUsize::new(0) });
+        for _ in 1..n {
+            let s = s.clone();
+            thread::spawn(move || {
+                let mut seen = 0;
+                loop {
+                    let job = {
+                        let mut g = s.state.lock().unwrap();
+                        while g.0 == seen { g = s.go.wait(g).unwrap(); }
+                        seen = g.0;
+                        g.1.unwrap()
+                    };
+                    work(&s, job);
+                    let mut g = s.state.lock().unwrap();
+                    g.2 -= 1;
+                    if g.2 == 0 { s.done.notify_one(); }
+                }
+            });
+        }
+        Crew { s, n }
+    }
+    /// f(0), f(1) ... f(count-1), on all cores; comes back when all are done.
+    fn run(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        // the job lives on this stack frame, and no thread touches it after `done`
+        let job = Send_(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), Job>(f) }, count);
+        self.s.next.store(0, SeqCst);
+        if self.n > 1 {
+            let mut g = self.s.state.lock().unwrap();
+            *g = (g.0 + 1, Some(job), self.n - 1);
+            self.s.go.notify_all();
+        }
+        work(&self.s, job);
+        if self.n > 1 {
+            let mut g = self.s.state.lock().unwrap();
+            while g.2 > 0 { g = self.s.done.wait(g).unwrap(); }
+        }
+    }
+}
+fn work(s: &Shared, job: Send_) {
+    loop {
+        let i = s.next.fetch_add(1, SeqCst);
+        if i >= job.1 { return; }
+        unsafe { (*job.0)(i) }
+    }
+}
+
+/* --------------------------------------------------------------------------------------------------------- small things */
+
+#[derive(Clone, Copy)]
+struct Mem(*mut P4);
+unsafe impl Send for Mem {}
+unsafe impl Sync for Mem {}
+impl Mem {
+    #[inline(always)]
+    fn get(self, i: usize) -> P4 { unsafe { *self.0.add(i) } }
+    #[inline(always)]
+    fn put(self, i: usize, v: P4) { unsafe { *self.0.add(i) = v } }
+    fn row<'a>(self, i: usize, n: usize) -> &'a [f32] { unsafe { std::slice::from_raw_parts(self.0.add(i) as *const f32, 4 * n) } }
+    #[allow(clippy::mut_from_ref)]
+    fn row_mut<'a>(self, i: usize, n: usize) -> &'a mut [f32] { unsafe { std::slice::from_raw_parts_mut(self.0.add(i) as *mut f32, 4 * n) } }
+}
+#[derive(Clone, Copy)]
+struct Bytes(*mut u8);
+unsafe impl Send for Bytes {}
+unsafe impl Sync for Bytes {}
+impl Bytes {
+    #[inline(always)]
+    fn at<T: Copy>(self, byte: usize) -> T { unsafe { (self.0.add(byte) as *const T).read_unaligned() } }
+}
+#[inline(always)]
+fn sat(v: f32) -> f32 { v.max(0.).min(1.) }
+#[inline(always)]
+fn add(a: P4, b: P4) -> P4 { [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]] }
+#[inline(always)]
+fn mul(a: P4, k: f32) -> P4 { [a[0] * k, a[1] * k, a[2] * k, a[3] * k] }
+#[inline(always)]
+fn over(s: P4, b: P4) -> P4 { add(s, mul(b, 1. - s[3])) }
+
+/* ------------------------------------------------------------------------------------------------------------- one tile */
+
+/// Integral of the part of a pixel that lies right of an edge at x.
+#[inline(always)]
+fn right_of(x: f32) -> f32 { if x <= 0. { x } else if x >= 1. { 0.5 } else { x - 0.5 * x * x } }
+
+#[repr(C, align(64))]
+struct Plane([f32; N]);
+#[repr(C, align(64))]
+struct Layer { r: [f32; N], g: [f32; N], b: [f32; N], a: [f32; N] }
+impl Layer {
+    fn new() -> Box<Layer> { Box::new(Layer { r: [0.; N], g: [0.; N], b: [0.; N], a: [0.; N] }) }
+    fn clear(&mut self) { self.r.fill(0.); self.g.fill(0.); self.b.fill(0.); self.a.fill(0.); }
+    #[inline(always)]
+    fn get(&self, i: usize) -> P4 { [self.r[i], self.g[i], self.b[i], self.a[i]] }
+    #[inline(always)]
+    fn put(&mut self, i: usize, v: P4) { self.r[i] = v[0]; self.g[i] = v[1]; self.b[i] = v[2]; self.a[i] = v[3]; }
+}
+
+/// How much of each pixel lies inside: edges in thousandths of a pixel from the corner of the tile.
+fn coverage(segs: &[[i16; 5]], area: f32, evenodd: bool, out: &mut [f32; N]) {
+    out.fill(area);
+    for s in segs {
+        if s[1] != s[3] {
+            let (x0, y0, dx, y1) = (s[0] as f32 * EDGE, s[1] as f32 * EDGE, (s[2] as i32 - s[0] as i32) as f32 * EDGE, s[3] as f32 * EDGE);
+            let slope = dx / (y1 - y0);
+            let (top, end) = (y0.min(y1).floor().max(0.) as usize, y0.max(y1).ceil().clamp(0., TH as f32) as usize);
+            for py in top..end {
+                let (a0, a1) = (y0 - py as f32, y1 - py as f32);
+                let (c0, c1) = (sat(a0), sat(a1));
+                let dy = c0 - c1;
+                if dy == 0. { continue; }
+                let (xa, xb) = (x0 + (c0 - a0) * slope, x0 + (c1 - a0) * slope);
+                let (lo, hi) = (xa.min(xb), xa.max(xb));
+                let row = &mut out[py * TW..(py + 1) * TW];
+                // left of the edge nothing, right of it all; only the pixels that it crosses are worked out
+                let from = lo.floor().clamp(0., TW as f32) as usize;
+                let to = (hi.ceil().clamp(0., TW as f32) as usize).max(from);
+                for (px, v) in row.iter_mut().enumerate().take(to).skip(from) {
+                    let (l, h) = (lo - px as f32, hi - px as f32);
+                    *v += dy * if h - l < 1e-3 { 1. - sat(0.5 * (l + h)) } else { (right_of(h) - right_of(l)) / (h - l) };
+                }
+                for v in &mut row[to..] { *v += dy; }
+            }
+        }
+        if s[4] != 0 {
+            let (sign, y) = (if s[4] > 0 { 1f32 } else { -1. }, (s[4] as i32).abs() as f32 * EDGE);
+            for py in 0..TH {
+                let v = sign * sat(py as f32 + 2. - y);
+                if v != 0. { for q in &mut out[py * TW..(py + 1) * TW] { *q += v; } }
+            }
+        }
+    }
+    if evenodd {
+        for v in out.iter_mut() { let a = v.abs(); let a = a - 2. * (a * 0.5).floor(); *v = if a > 1. { 2. - a } else { a }; }
+    } else {
+        for v in out.iter_mut() { *v = v.abs().min(1.); }
+    }
+}
+
+fn texel(pool: Mem, off: usize, w: i32, h: i32, mut x: i32, mut y: i32, repeat: bool) -> P4 {
+    if repeat { x = x.rem_euclid(w); y = y.rem_euclid(h); } else if x < 0 || y < 0 || x >= w || y >= h { return [0.; 4]; }
+    pool.get(off + (y * w + x) as usize)
+}
+fn bilinear(pool: Mem, off: usize, w: i32, h: i32, u: f32, v: f32, repeat: bool) -> P4 {
+    let (u, v) = (u - 0.5, v - 0.5);
+    let (fu, fv) = (u.floor(), v.floor());
+    let (a, b, x, y) = (u - fu, v - fv, fu as i32, fv as i32);
+    if a < 1e-3 && b < 1e-3 { return texel(pool, off, w, h, x, y, repeat); }
+    let t = |i, j| texel(pool, off, w, h, x + i, y + j, repeat);
+    add(mul(add(mul(t(0, 0), 1. - a), mul(t(1, 0), a)), 1. - b), mul(add(mul(t(0, 1), 1. - a), mul(t(1, 1), a)), b))
+}
+
+/// Paints: 0 a colour, 1 a linear gradient, 2 a radial one, 3 a picture, 4 a gradient round a point .
+fn paint_at(kind: i32, p: &[f32; 16], x: f32, y: f32, luts: Bytes, pool: Mem) -> P4 {
+    if kind == 3 {
+        let q = |i: usize| p[i].to_bits() as i32;
+        return mul(bilinear(pool, q(12) as usize, q(13), q(14), p[5] * x + p[6] * y + p[7], p[8] * x + p[9] * y + p[10], q(11) != 0), p[4]);
+    }
+    let mut t = p[5] * x + p[6] * y + p[7];
+    if kind == 2 {
+        let (v, fx, fy) = (p[8] * x + p[9] * y + p[10], p[11], p[12]);
+        if fx == 0. && fy == 0. { t = (t * t + v * v).sqrt(); } else {
+            let (dx, dy) = (t - fx, v - fy);
+            let (a, b, c) = (dx * dx + dy * dy, fx * dx + fy * dy, 1. - fx * fx - fy * fy);
+            t = if a <= 0. { 0. } else { a / ((b * b + a * c).max(0.).sqrt() - b) };
+        }
+    }
+    if kind == 4 { t = t.atan2(-(p[8] * x + p[9] * y + p[10])) * 0.15915494 - p[11]; }
+    if kind == 4 || p[14] == 1. { t -= t.floor(); } else if p[14] == 2. { t = (t - 2. * (t * 0.5 + 0.5).floor()).abs(); }
+    let t = sat(t) * 255.;
+    let i = (t as usize).min(254);
+    let (k, at) = (t - i as f32, 16 * (p[13] as usize * 256 + i));
+    mul(add(mul(luts.at::<P4>(at), 1. - k), mul(luts.at::<P4>(at + 16), k)), p[4])
+}
+
+type P3 = [f32; 3];
+fn lum(c: P3) -> f32 { 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
+fn least(c: P3) -> f32 { c[0].min(c[1]).min(c[2]) }
+fn most(c: P3) -> f32 { c[0].max(c[1]).max(c[2]) }
+fn set_lum(c: P3, l: f32) -> P3 {
+    let d = l - lum(c);
+    let mut c = c.map(|v| v + d);
+    let (n, m, l) = (least(c), most(c), lum(c));
+    if n < 0. { c = c.map(|v| l + (v - l) * (l / (l - n))); }
+    if m > 1. { c = c.map(|v| l + (v - l) * ((1. - l) / (m - l))); }
+    c
+}
+fn set_sat(c: P3, s: f32) -> P3 { let (n, d) = (least(c), most(c) - least(c)); if d > 0. { c.map(|v| (v - n) * s / d) } else { [0.; 3] } }
+fn mode(m: i32, b: f32, s: f32) -> f32 {
+    match m {
+        1 => b * s,
+        2 => b + s - b * s,
+        3 => if b <= 0.5 { 2. * b * s } else { 1. - 2. * (1. - b) * (1. - s) },
+        4 => b.min(s),
+        5 => b.max(s),
+        6 => if b <= 0. { 0. } else if s >= 1. { 1. } else { (b / (1. - s)).min(1.) },
+        7 => if b >= 1. { 1. } else if s <= 0. { 0. } else { 1. - ((1. - b) / s).min(1.) },
+        8 => if s <= 0.5 { 2. * b * s } else { 1. - 2. * (1. - b) * (1. - s) },
+        9 => if s <= 0.5 { b - (1. - 2. * s) * b * (1. - b) } else {
+            let d = if b <= 0.25 { ((16. * b - 12.) * b + 4.) * b } else { b.sqrt() };
+            b + (2. * s - 1.) * (d - b)
+        },
+        10 => (b - s).abs(),
+        11 => b + s - 2. * b * s,
+        _ => s,
+    }
+}
+fn blend(m: i32, s: P4, b: P4) -> P4 {
+    if m == 0 { return over(s, b); }
+    if m == 16 { return add(s, b).map(|v| v.min(1.)); }
+    if s[3] <= 0. { return b; }
+    if b[3] <= 0. { return s; }
+    let (cs, cb) = ([s[0] / s[3], s[1] / s[3], s[2] / s[3]], [b[0] / b[3], b[1] / b[3], b[2] / b[3]]);
+    let r = match m {
+        12 => set_lum(set_sat(cs, most(cb) - least(cb)), lum(cb)),
+        13 => set_lum(set_sat(cb, most(cs) - least(cs)), lum(cb)),
+        14 => set_lum(cs, lum(cb)),
+        15 => set_lum(cb, lum(cs)),
+        _ => [mode(m, cb[0], cs[0]), mode(m, cb[1], cs[1]), mode(m, cb[2], cs[2])],
+    };
+    let k = s[3] * b[3];
+    let q = |i: usize| s[i] * (1. - b[3]) + b[i] * (1. - s[3]) + k * r[i];
+    [q(0), q(1), q(2), s[3] + b[3] - k]
+}
+
+/// Light letters are drawn a little heavier (Skia's text gamma and contrast). k: how light the letter is, 0..7.
+fn weight(a: f32, k: i32) -> f32 {
+    let s = ((k << 5) | (k << 2) | (k >> 1)) as f32 / 255.;
+    let d = 1. - s;
+    let (ls, ld) = (s.powf(2.2), d.powf(2.2));
+    let a = a + (1. - a) * ld * a;
+    sat(((ls * a + (1. - a) * ld).powf(1. / 2.2) - d) / (s - d))
+}
+
+struct Brush { layers: Vec<Box<Layer>>, mask: Box<Plane>, cov: Box<Plane>, ink: Box<Layer> }
+impl Brush { fn new() -> Brush { Brush { layers: vec![Layer::new()], mask: Box::new(Plane([1.; N])), cov: Box::new(Plane([1.; N])), ink: Layer::new() } } }
+thread_local!(static BRUSH: std::cell::RefCell<Brush> = std::cell::RefCell::new(Brush::new()));
+
+#[derive(Clone, Copy)]
+struct Fine { d: Bytes, tiles: usize, cmds: usize, paints: usize, segs: usize, luts: usize, pool: Mem, out: usize, w: usize, h: usize }
+impl Fine {
+    fn segs<'a>(&self, first: i32, info: i32) -> (&'a [[i16; 5]], f32) {
+        let p = unsafe { self.d.0.add(self.segs + 10 * first as usize) } as *const [i16; 5];
+        (unsafe { std::slice::from_raw_parts(p, (info & 0xffff) as usize) }, (info >> 16) as f32)
+    }
+    fn tile(&self, brush: &mut Brush, tx: usize, ty: usize) {
+        let cols = self.w.div_ceil(TW);
+        let (first, last) = (self.d.at::<i32>(self.tiles + 4 * (ty * cols + tx)), self.d.at::<i32>(self.tiles + 4 * (ty * cols + tx) + 4));
+        let Brush { layers, mask, cov, ink } = brush;
+        let (mut sp, mut open) = (0usize, true); // open: the mask lets everything through
+        layers[0].clear();
+        for i in first..last {
+            let c: [i32; 4] = self.d.at(self.cmds + 16 * i as usize);
+            match c[0] & 255 {
+                op @ (1 | 2) => {
+                    let mut whole = op == 2;
+                    if op == 1 {
+                        let (s, area) = self.segs(c[2], c[3]);
+                        coverage(s, area, c[0] >> 8 & 1 != 0, &mut cov.0);
+                        let k = (c[0] >> 9) - 1;
+                        if k >= 0 { for v in cov.0.iter_mut() { if *v > 0. && *v < 1. { *v = weight(*v, k); } } }
+                    }
+                    if !open {
+                        if whole { cov.0.copy_from_slice(&mask.0); whole = false; } else { for (v, m) in cov.0.iter_mut().zip(&mask.0) { *v *= *m; } }
+                    }
+                    let p: [f32; 16] = self.d.at(self.paints + 64 * c[1] as usize);
+                    let (kind, to) = (p[0] as i32, &mut *layers[sp]);
+                    if kind == 0 {
+                        if whole && p[4] >= 1. { to.r.fill(p[1]); to.g.fill(p[2]); to.b.fill(p[3]); to.a.fill(p[4]); continue; }
+                        if whole { cov.0.fill(1.); }
+                        for i in 0..N {
+                            let a = cov.0[i];
+                            let k = 1. - p[4] * a;
+                            to.r[i] = p[1] * a + to.r[i] * k;
+                            to.g[i] = p[2] * a + to.g[i] * k;
+                            to.b[i] = p[3] * a + to.b[i] * k;
+                            to.a[i] = p[4] * a + to.a[i] * k;
+                        }
+                    } else {
+                        if whole { cov.0.fill(1.); }
+                        let luts = Bytes(unsafe { self.d.0.add(self.luts) });
+                        for y in 0..TH { for x in 0..TW {
+                            let i = y * TW + x;
+                            ink.put(i, if cov.0[i] > 0. { paint_at(kind, &p, (tx * TW + x) as f32 + 0.5, (ty * TH + y) as f32 + 0.5, luts, self.pool) } else { [0.; 4] });
+                        } }
+                        for i in 0..N {
+                            let a = cov.0[i];
+                            let k = 1. - ink.a[i] * a;
+                            to.r[i] = ink.r[i] * a + to.r[i] * k;
+                            to.g[i] = ink.g[i] * a + to.g[i] * k;
+                            to.b[i] = ink.b[i] * a + to.b[i] * k;
+                            to.a[i] = ink.a[i] * a + to.a[i] * k;
+                        }
+                    }
+                }
+                3 => open = true,
+                4 => {
+                    let (s, area) = self.segs(c[2], c[3]);
+                    let fresh = c[1] != 0 || open;
+                    if fresh { coverage(s, area, c[0] >> 8 != 0, &mut mask.0); } else {
+                        coverage(s, area, c[0] >> 8 != 0, &mut cov.0);
+                        for (m, v) in mask.0.iter_mut().zip(&cov.0) { *m *= *v; }
+                    }
+                    open = false;
+                }
+                5 => {
+                    sp += 1;
+                    if layers.len() <= sp { layers.push(Layer::new()); } else { layers[sp].clear(); }
+                }
+                6 => {
+                    let (low, high) = layers.split_at_mut(sp);
+                    let (b, s, a) = (&mut *low[sp - 1], &*high[0], f32::from_bits(c[2] as u32));
+                    if open { cov.0.fill(a); } else { for (v, m) in cov.0.iter_mut().zip(&mask.0) { *v = a * *m; } }
+                    if c[1] == 0 {
+                        for i in 0..N {
+                            let a = cov.0[i];
+                            let k = 1. - s.a[i] * a;
+                            b.r[i] = s.r[i] * a + b.r[i] * k;
+                            b.g[i] = s.g[i] * a + b.g[i] * k;
+                            b.b[i] = s.b[i] * a + b.b[i] * k;
+                            b.a[i] = s.a[i] * a + b.a[i] * k;
+                        }
+                    } else { for i in 0..N { b.put(i, blend(c[1], mul(s.get(i), cov.0[i]), b.get(i))); } }
+                    sp -= 1;
+                }
+                7 => {
+                    let (low, high) = layers.split_at_mut(sp);
+                    let (b, s) = (&mut *low[sp - 1], &*high[0]);
+                    for i in 0..N {
+                        let m = if c[1] != 0 { s.a[i] } else { 0.2125 * s.r[i] + 0.7154 * s.g[i] + 0.0721 * s.b[i] };
+                        b.r[i] *= m; b.g[i] *= m; b.b[i] *= m; b.a[i] *= m;
+                    }
+                    sp -= 1;
+                }
+                8 => layers[sp].clear(),
+                _ => {}
+            }
+        }
+        let (l, x0, y0) = (&*layers[sp], tx * TW, ty * TH);
+        let n = TW.min(self.w - x0);
+        for y in 0..TH.min(self.h - y0) {
+            let row = self.pool.row_mut(self.out + (y0 + y) * self.w + x0, n);
+            for (x, q) in row.chunks_exact_mut(4).enumerate() { let i = y * TW + x; q[0] = l.r[i]; q[1] = l.g[i]; q[2] = l.b[i]; q[3] = l.a[i]; }
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------------------------------- filters, pixel rows */
+
+fn to_linear(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) } }
+fn to_srgb(c: f32) -> f32 { if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1. / 2.4) - 0.055 } }
+
+/// The noise of feTurbulence as the SVG specification defines it.
+fn noise2(lat: &[f32], ch: usize, vx: f32, vy: f32) -> f32 {
+    let t = vx.floor(); let bx0 = (t as i32 & 255) as usize; let bx1 = (bx0 + 1) & 255; let rx0 = vx - t; let rx1 = rx0 - 1.;
+    let t = vy.floor(); let by0 = (t as i32 & 255) as usize; let by1 = (by0 + 1) & 255; let ry0 = vy - t; let ry1 = ry0 - 1.;
+    let (i, j) = (lat[bx0] as usize, lat[bx1] as usize);
+    let (b00, b10, b01, b11) = (lat[i + by0] as usize, lat[j + by0] as usize, lat[i + by1] as usize, lat[j + by1] as usize);
+    let (sx, sy) = (rx0 * rx0 * (3. - 2. * rx0), ry0 * ry0 * (3. - 2. * ry0));
+    let g = &lat[514 + ch * 1028..];
+    let (u, v) = (rx0 * g[2 * b00] + ry0 * g[2 * b00 + 1], rx1 * g[2 * b10] + ry0 * g[2 * b10 + 1]);
+    let a = u + sx * (v - u);
+    let (u, v) = (rx0 * g[2 * b01] + ry1 * g[2 * b01 + 1], rx1 * g[2 * b11] + ry1 * g[2 * b11 + 1]);
+    let b = u + sx * (v - u);
+    a + sy * (b - a)
+}
+/// A fixed ordered noise below one code value keeps soft gradients free of bands.
+#[inline(always)]
+fn grain(x: usize, y: usize) -> f32 { let t = 0.06711056 * x as f32 + 0.00583715 * y as f32; let v = 52.9829189 * (t - t.floor()); v - v.floor() }
+
+/* ----------------------------------------------------------------------------------------------------------- messages */
+
+#[derive(Debug, Clone)]
+enum J { Null, Bool(bool), Num(f64), Str(String), Arr(Vec<J>), Obj(HashMap<String, J>) }
+impl J {
+    fn parse(s: &[u8]) -> J { Self::value(s, &mut 0) }
+    fn space(s: &[u8], i: &mut usize) { while *i < s.len() && s[*i].is_ascii_whitespace() { *i += 1; } }
+    fn value(s: &[u8], i: &mut usize) -> J {
+        Self::space(s, i);
+        match s[*i] {
+            b'{' => {
+                let mut o = HashMap::new();
+                *i += 1;
+                loop {
+                    Self::space(s, i);
+                    if s[*i] == b'}' { *i += 1; return J::Obj(o); }
+                    if s[*i] == b',' { *i += 1; continue; }
+                    let k = Self::string(s, i);
+                    Self::space(s, i);
+                    *i += 1;
+                    o.insert(k, Self::value(s, i));
+                }
+            }
+            b'[' => {
+                let mut a = Vec::new();
+                *i += 1;
+                loop {
+                    Self::space(s, i);
+                    if s[*i] == b']' { *i += 1; return J::Arr(a); }
+                    if s[*i] == b',' { *i += 1; continue; }
+                    a.push(Self::value(s, i));
+                }
+            }
+            b'"' => J::Str(Self::string(s, i)),
+            b't' => { *i += 4; J::Bool(true) }
+            b'f' => { *i += 5; J::Bool(false) }
+            b'n' => { *i += 4; J::Null }
+            _ => {
+                let a = *i;
+                while *i < s.len() && matches!(s[*i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') { *i += 1; }
+                J::Num(std::str::from_utf8(&s[a..*i]).unwrap().parse().expect("a number"))
+            }
+        }
+    }
+    fn string(s: &[u8], i: &mut usize) -> String {
+        let mut out = Vec::new();
+        *i += 1;
+        while s[*i] != b'"' {
+            if s[*i] == b'\\' {
+                *i += 1;
+                match s[*i] {
+                    b'n' => out.push(b'\n'), b't' => out.push(b'\t'), b'r' => out.push(b'\r'), b'b' => out.push(8), b'f' => out.push(12),
+                    b'u' => {
+                        let hex = |a: usize| u32::from_str_radix(std::str::from_utf8(&s[a..a + 4]).unwrap(), 16).unwrap();
+                        let mut c = hex(*i + 1);
+                        *i += 4;
+                        if (0xd800..0xdc00).contains(&c) && s[*i + 1] == b'\\' { c = 0x10000 + ((c - 0xd800) << 10) + (hex(*i + 3) - 0xdc00); *i += 6; }
+                        out.extend(char::from_u32(c).unwrap_or('?').to_string().bytes());
+                    }
+                    c => out.push(c),
+                }
+            } else { out.push(s[*i]); }
+            *i += 1;
+        }
+        *i += 1;
+        String::from_utf8_lossy(&out).into_owned()
+    }
+    fn get(&self, k: &str) -> &J { if let J::Obj(o) = self { o.get(k).unwrap_or(&J::Null) } else { &J::Null } }
+    fn num(&self) -> f64 { match self { J::Num(v) => *v, J::Bool(b) => *b as i32 as f64, _ => 0. } }
+    fn or(&self, d: f64) -> f64 { if let J::Num(v) = self { *v } else { d } }
+    fn us(&self) -> usize { self.num() as usize }
+    fn text(&self) -> &str { if let J::Str(s) = self { s } else { "" } }
+    fn list(&self) -> &[J] { if let J::Arr(a) = self { a } else { &[] } }
+}
+fn quoted(s: &str) -> String {
+    s.chars().fold(String::from("\""), |mut o, c| { match c { '"' => o += "\\\"", '\\' => o += "\\\\", c if (c as u32) < 32 => o += " ", c => o.push(c) } o }) + "\""
+}
+
+/* ------------------------------------------------------------------------------------------------------------- drawing */
+
+struct Renderer { crew: Crew, pool: Vec<P4>, acc: Vec<P4>, files: HashMap<String, Vec<P4>>, times: Option<HashMap<String, f64>> }
+impl Renderer {
+    /// dst(x, y) = f(x, y) for a whole picture, rows shared out to all cores.
+    fn each(&self, pool: Mem, dst: usize, w: usize, h: usize, f: &(dyn Fn(usize, usize) -> P4 + Sync)) {
+        self.crew.run(h.div_ceil(8), &|k| for y in k * 8..(k * 8 + 8).min(h) { for x in 0..w { pool.put(dst + y * w + x, f(x, y)); } });
+    }
+
+    fn step(&mut self, s: &[J], m: &J, d: Bytes) -> Result<(), String> {
+        let (op, w, h) = (s[0].text(), s[1].us(), s[2].us());
+        let a = &s[3..];
+        let u = |i: usize| a[i].us();
+        let f = |i: usize| a.get(i).map_or(0., |v| v.num()) as f32;
+        let pool = Mem(self.pool.as_mut_ptr());
+        let (iw, ih) = (w as i32, h as i32);
+        match op {
+            "fine" => {
+                let q = Fine { d, tiles: u(1), cmds: u(2), paints: u(3), segs: m.get("segs").us(), luts: m.get("luts").us(), pool, out: u(0), w, h };
+                let (cols, rows) = (w.div_ceil(TW), h.div_ceil(TH));
+                // eight tiles at a time: small enough to share out evenly, large enough not to queue for work
+                self.crew.run((cols * rows).div_ceil(8), &|k| BRUSH.with(|b| for t in k * 8..(k * 8 + 8).min(cols * rows) { q.tile(&mut b.borrow_mut(), t % cols, t / cols); }));
+            }
+            "blur" => {
+                let (src, dst, sigma, vertical) = (u(0), u(1), f(2), a[3].num() != 0.);
+                let r = ((3. * sigma).ceil() as i32).min(64);
+                let taps: Vec<f32> = (-r..=r).map(|i| (-0.5 / (sigma * sigma) * (i * i) as f32).exp()).collect();
+                let total = 1. / taps.iter().sum::<f32>();
+                self.crew.run(h.div_ceil(4), &|k| for y in k * 4..(k * 4 + 4).min(h) {
+                    let to = pool.row_mut(dst + y * w, w);
+                    to.fill(0.);
+                    for (n, g) in taps.iter().enumerate() {
+                        let (i, g) = (n as i32 - r, g * total);
+                        if vertical {
+                            let v = y as i32 + i;
+                            if v >= 0 && v < ih { for (o, q) in to.iter_mut().zip(pool.row(src + v as usize * w, w)) { *o += q * g; } }
+                        } else {
+                            let (skip, from) = ((-i).max(0) as usize, i.max(0) as usize);
+                            if skip >= w || from >= w { continue; }
+                            let row = pool.row(src + y * w, w);
+                            for (o, q) in to[4 * skip..].iter_mut().zip(&row[4 * from..]) { *o += q * g; }
+                        }
+                    }
+                });
+            }
+            "convert" => {
+                let (src, linear) = (u(0), a[2].num() != 0.);
+                const T: usize = 1 << 14; // the curves as a table: a power for each colour of each pixel takes too long
+                static TABLE: std::sync::OnceLock<[Vec<f32>; 2]> = std::sync::OnceLock::new();
+                let table = &TABLE.get_or_init(|| [to_srgb as fn(f32) -> f32, to_linear].map(|g| (0..=T + 1).map(|i| g(i as f32 / T as f32)).collect()))[linear as usize];
+                let look = |v: f32| { let t = sat(v) * T as f32; let i = t as usize; let k = t - i as f32; table[i] * (1. - k) + table[i + 1] * k };
+                self.each(pool, u(1), w, h, &|x, y| {
+                    let c = pool.get(src + y * w + x);
+                    if c[3] > 0. { let q = 1. / c[3]; [look(c[0] * q) * c[3], look(c[1] * q) * c[3], look(c[2] * q) * c[3], c[3]] } else { c }
+                });
+            }
+            "color_matrix" => {
+                let (src, k): (usize, [f32; 20]) = (u(0), d.at(u(2)));
+                self.each(pool, u(1), w, h, &|x, y| {
+                    let c = pool.get(src + y * w + x);
+                    let i = if c[3] > 0. { 1. / c[3] } else { 0. };
+                    let row = |j: usize| sat(k[j] * c[0] * i + k[j + 1] * c[1] * i + k[j + 2] * c[2] * i + k[j + 3] * c[3] + k[j + 4]);
+                    let a = row(15);
+                    [row(0) * a, row(5) * a, row(10) * a, a]
+                });
+            }
+            "transfer" => {
+                let (src, t) = (u(0), u(2));
+                self.each(pool, u(1), w, h, &|x, y| {
+                    let c = pool.get(src + y * w + x);
+                    let i = if c[3] > 0. { 1. / c[3] } else { 0. };
+                    let look = |v: f32, ch: usize| d.at::<f32>(t + 16 * (sat(v) * 255. + 0.5) as usize + 4 * ch);
+                    let a = look(c[3], 3);
+                    [look(c[0] * i, 0) * a, look(c[1] * i, 1) * a, look(c[2] * i, 2) * a, a]
+                });
+            }
+            "composite" => {
+                let (src, src2, op, k) = (u(0), u(1), a[3].num() as i32, [f(4), f(5), f(6), f(7)]);
+                self.each(pool, u(2), w, h, &|x, y| {
+                    let (a, b) = (pool.get(src + y * w + x), pool.get(src2 + y * w + x));
+                    match op {
+                        0 => over(a, b),
+                        1 => mul(a, b[3]),
+                        2 => mul(a, 1. - b[3]),
+                        3 => add(mul(a, b[3]), mul(b, 1. - a[3])),
+                        4 => add(mul(a, 1. - b[3]), mul(b, 1. - a[3])),
+                        5 => {
+                            let q = |i: usize| k[0] * a[i] * b[i] + k[1] * a[i] + k[2] * b[i] + k[3];
+                            let w = sat(q(3));
+                            [q(0).max(0.).min(w), q(1).max(0.).min(w), q(2).max(0.).min(w), w]
+                        }
+                        _ => blend(op - 16, a, b),
+                    }
+                });
+            }
+            "morph" => {
+                let (src, r, vertical, grow) = (u(0), a[2].num() as i32, a[3].num() != 0., a[4].num() != 0.);
+                self.each(pool, u(1), w, h, &|x, y| {
+                    let mut c = pool.get(src + y * w + x);
+                    for i in -r..=r {
+                        let q = texel(pool, src, iw, ih, x as i32 + if vertical { 0 } else { i }, y as i32 + if vertical { i } else { 0 }, false);
+                        for j in 0..4 { c[j] = if grow { c[j].max(q[j]) } else { c[j].min(q[j]) }; }
+                    }
+                    c
+                });
+            }
+            "shrink" => {
+                let (src, sw, sh, kx, ky) = (u(0), u(2), u(3), u(4), u(5));
+                let k = 1. / (kx * ky) as f32;
+                self.each(pool, u(1), w, h, &|x, y| {
+                    let mut c = [0f32; 4];
+                    for j in y * ky..(y * ky + ky).min(sh) { for i in x * kx..(x * kx + kx).min(sw) { c = add(c, pool.get(src + j * sw + i)); } }
+                    mul(c, k)
+                });
+            }
+            "grow" => {
+                let (src, sw, sh, kx, ky) = (u(0), u(2) as i32, u(3) as i32, f(4), f(5));
+                self.each(pool, u(1), w, h, &|x, y| bilinear(pool, src, sw, sh, (x as f32 + 0.5) / kx, (y as f32 + 0.5) / ky, false));
+            }
+            "load" => {
+                let file = a[1].text().to_string();
+                if !self.files.contains_key(&file) {
+                    let o = Command::new("ffmpeg").args(["-nostdin", "-v", "error", "-i", &file, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"]).output().map_err(|e| e.to_string())?;
+                    if o.stdout.len() != w * h * 4 { return Err(format!("{file} is not {w}x{h}")); }
+                    if self.files.values().map(|v| v.len() * 16).sum::<usize>() > 1 << 29 { self.files.clear(); }
+                    self.files.insert(file.clone(), o.stdout.chunks_exact(4).map(|c| { let a = c[3] as f32 / 255.; [c[0] as f32 / 255. * a, c[1] as f32 / 255. * a, c[2] as f32 / 255. * a, a] }).collect());
+                }
+                self.pool[u(0)..u(0) + w * h].copy_from_slice(&self.files[&file]);
+            }
+            "crop" => {
+                let (src, x0, y0, x1, y1) = (u(0), f(2) as i32, f(3) as i32, f(4) as i32, f(5) as i32);
+                self.each(pool, u(1), w, h, &|x, y| { let (i, j) = (x as i32, y as i32); if i >= x0 && j >= y0 && i < x1 && j < y1 { pool.get(src + y * w + x) } else { [0.; 4] } });
+            }
+            "offset" => {
+                let (src, dx, dy) = (u(0), f(2), f(3));
+                self.each(pool, u(1), w, h, &|x, y| bilinear(pool, src, iw, ih, x as f32 + 0.5 - dx, y as f32 + 0.5 - dy, false));
+            }
+            "flood" => { let c = [f(1), f(2), f(3), f(4)]; self.each(pool, u(0), w, h, &|_, _| c); }
+            "displace" => {
+                let (src, map, sx, sy, cx, cy) = (u(0), u(1), f(3), f(4), u(5), u(6));
+                self.each(pool, u(2), w, h, &|x, y| {
+                    let m = pool.get(map + y * w + x);
+                    let i = if m[3] > 0. { 1. / m[3] } else { 0. };
+                    let v = [m[0] * i, m[1] * i, m[2] * i, m[3]];
+                    bilinear(pool, src, iw, ih, x as f32 + 0.5 + sx * (v[cx] - 0.5), y as f32 + 0.5 + sy * (v[cy] - 0.5), false)
+                });
+            }
+            "turbulence" => {
+                let lat: Vec<f32> = (0..514 + 4 * 1028).map(|i| d.at(u(1) + 4 * i)).collect();
+                let (k, fx, fy, octaves, fractal, steps): ([f32; 6], _, _, _, _, _) = (d.at(u(2)), f(3), f(4), u(5), a[6].num() != 0., a[7].num() != 0.);
+                self.each(pool, u(0), w, h, &|x, y| {
+                    let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let (ux, uy) = (k[0] * x + k[2] * y + k[4] + 0.5, k[1] * x + k[3] * y + k[5] + 0.5);
+                    let mut v = [0f32; 4];
+                    for (ch, o) in v.iter_mut().enumerate() {
+                        let (mut sum, mut vx, mut vy, mut ratio) = (0., ux * fx, uy * fy, 1.);
+                        for _ in 0..octaves { let n = noise2(&lat, ch, vx, vy); sum += if fractal { n } else { n.abs() } / ratio; vx *= 2.; vy *= 2.; ratio *= 2.; }
+                        *o = sat(if fractal { (sum + 1.) * 0.5 } else { sum });
+                    }
+                    let c = [v[0] * v[3], v[1] * v[3], v[2] * v[3], v[3]];
+                    if steps { c.map(|v| (v * 255. + 0.5).floor() / 255.) } else { c }
+                });
+            }
+            "lighting" => {
+                let (src, scale, k, shine, lx, ly, lz, col) = (u(0), f(2), f(3), f(4), f(5), f(6), f(7), [f(8), f(9), f(10)]);
+                let (specular, steps) = (a[11].num() != 0., a[12].num() != 0.);
+                let height = |x: i32, y: i32| { let v = pool.get(src + y.clamp(0, ih - 1) as usize * w + x.clamp(0, iw - 1) as usize)[3]; if steps { (v * 255. + 0.5).floor() / 255. } else { v } };
+                self.each(pool, u(1), w, h, &|x, y| {
+                    let a = |i: i32, j: i32| height(x as i32 + i, y as i32 + j);
+                    let nx = -scale * 0.25 * ((a(1, -1) + 2. * a(1, 0) + a(1, 1)) - (a(-1, -1) + 2. * a(-1, 0) + a(-1, 1)));
+                    let ny = -scale * 0.25 * ((a(-1, 1) + 2. * a(0, 1) + a(1, 1)) - (a(-1, -1) + 2. * a(0, -1) + a(1, -1)));
+                    let n = 1. / (nx * nx + ny * ny + 1.).sqrt();
+                    if specular {
+                        let hz = lz + 1.;
+                        let hl = 1. / (lx * lx + ly * ly + hz * hz).sqrt();
+                        let c = col.map(|q| sat(q * k * ((nx * lx + ny * ly + hz) * n * hl).max(0.).powf(shine)));
+                        [c[0], c[1], c[2], most(c)]
+                    } else {
+                        let c = col.map(|q| sat(q * k * ((nx * lx + ny * ly + lz) * n).max(0.)));
+                        [c[0], c[1], c[2], 1.]
+                    }
+                });
+            }
+            _ => return Err(format!("Unknown step {op}")),
+        }
+        Ok(())
+    }
+
+    /// Draws a picture; None while the sub-frames of one shutter opening are still being added up.
+    fn draw(&mut self, m: &J, d: Bytes) -> Result<Option<Mem>, String> {
+        let need = m.get("pool").us();
+        if need > self.pool.len() {
+            self.pool = Vec::new();
+            let n = need + need / 4;
+            self.pool.try_reserve_exact(n).map_err(|_| format!("This frame needs {:.1} GB of memory", n as f64 / 67108864.))?;
+            self.pool.resize(n, [0.; 4]);
+        }
+        for s in m.get("steps").list() {
+            let t = Instant::now();
+            self.step(s.list(), m, d)?;
+            if let Some(q) = &mut self.times { *q.entry(s.list()[0].text().to_string()).or_default() += t.elapsed().as_secs_f64(); }
+        }
+        let (n, subs) = (m.get("w").us() * m.get("h").us(), m.get("subs").or(1.) as usize);
+        let img = Mem(unsafe { self.pool.as_mut_ptr().add(m.get("main").us()) });
+        if subs < 2 { return Ok(Some(img)); }
+        if m.get("sub").us() == 0 { self.acc.clear(); self.acc.resize(n, [0.; 4]); }
+        for (a, i) in self.acc.iter_mut().zip(0..n) { *a = add(*a, mul(img.get(i), 1. / subs as f32)); }
+        Ok((m.get("sub").us() == subs - 1).then(|| Mem(self.acc.as_mut_ptr())))
+    }
+
+    fn nv12(&self, img: Mem, w: usize, h: usize, out: &mut [u8]) {
+        let o = Bytes(out.as_mut_ptr());
+        self.crew.run(h.div_ceil(8), &|k| {
+            let o = o;
+            for y in k * 8..(k * 8 + 8).min(h) {
+                let (row, to) = (img.row(y * w, w), unsafe { std::slice::from_raw_parts_mut(o.0.add(y * w), w) });
+                for (x, (t, c)) in to.iter_mut().zip(row.chunks_exact(4)).enumerate() {
+                    *t = (16. + 219. * (0.2126 * sat(c[0]) + 0.7152 * sat(c[1]) + 0.0722 * sat(c[2])) + grain(x, y)) as i32 as u8;
+                }
+                if y % 2 == 1 { continue; }
+                let uv = unsafe { std::slice::from_raw_parts_mut(o.0.add(w * h + y / 2 * w), w) };
+                for x in (0..w).step_by(2) {
+                    let mut s = [0f32; 3];
+                    for (i, j) in [(0, 0), (1, 0), (0, 1), (1, 1)] { let q = img.get((y + j).min(h - 1) * w + (x + i).min(w - 1)); for c in 0..3 { s[c] += sat(q[c]) * 0.25; } }
+                    let (l, d) = (0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2], grain(x / 2, y / 2));
+                    uv[x] = (128. + 224. * (s[2] - l) / 1.8556 + d) as i32 as u8;
+                    uv[x + 1] = (128. + 224. * (s[0] - l) / 1.5748 + d) as i32 as u8;
+                }
+            }
+        });
+    }
+    fn rgb(&self, img: Mem, w: usize, h: usize, dither: f32) -> Vec<u8> {
+        let mut out = vec![0u8; w * h * 3];
+        for y in 0..h { for x in 0..w {
+            let (c, d) = (img.get(y * w + x), 0.5 + (grain(x, y) - 0.5) * dither);
+            for i in 0..3 { out[3 * (y * w + x) + i] = (sat(c[i]) * 255. + d) as u8; }
+        } }
+        out
+    }
+}
+
+/* ------------------------------------------------------------------------------------------------------------- encoder */
+
+/// FFmpeg behind a short queue, so that drawing and encoding overlap. A file has its name only when it is whole.
+struct Encoder { to: mpsc::Sender<Option<Vec<u8>>>, free: mpsc::Receiver<Vec<u8>>, end: JoinHandle<Result<(), String>>, lost: Arc<AtomicUsize> }
+impl Encoder {
+    fn open(m: &J) -> Result<Encoder, String> {
+        let (file, w, h) = (m.get("file").text().to_string(), m.get("w").us(), m.get("h").us());
+        let (part, log) = (format!("{file}.part"), format!("{file}.log"));
+        let (fps, quality) = (m.get("fps").num(), format!("{}", m.get("quality").or(17.)));
+        let tags = ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv"];
+        let mut p: Child = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "nv12", "-s", &format!("{w}x{h}"), "-r", &format!("{fps}")]).args(tags)
+            .args(["-i", "-", "-c:v", "libx264", "-preset", "medium", "-tune", "animation", "-crf", &quality, "-g", &format!("{}", (fps * 4.) as i64)]).args(tags)
+            .args(["-pix_fmt", "yuv420p", "-video_track_timescale", "90000", "-movflags", "+faststart", "-f", "mp4", &part])
+            .stdin(Stdio::piped()).stderr(File::create(&log).map_err(|e| e.to_string())?).spawn().map_err(|e| format!("FFmpeg is needed on the PATH ({e})"))?;
+        full_speed(p.id());
+        let ((to, full), (back, free)) = (mpsc::channel::<Option<Vec<u8>>>(), mpsc::channel());
+        for _ in 0..5 { back.send(vec![0u8; w * h * 3 / 2]).unwrap(); }
+        let lost = Arc::new(AtomicUsize::new(0));
+        let gone = lost.clone();
+        let end = thread::spawn(move || {
+            let mut pipe = p.stdin.take().unwrap();
+            let mut bad = false;
+            while let Ok(Some(buf)) = full.recv() { bad = bad || pipe.write_all(&buf).is_err(); let _ = back.send(buf); }
+            drop(pipe);
+            let ok = p.wait().map(|s| s.success()).unwrap_or(false) && !bad;
+            let text = fs::read_to_string(&log).unwrap_or_default();
+            let _ = fs::remove_file(&log);
+            if gone.load(SeqCst) != 0 || !ok { let _ = fs::remove_file(&part); return if ok || gone.load(SeqCst) != 0 { Ok(()) } else { Err(format!("FFmpeg failed: {}", text.trim())) }; }
+            fs::rename(&part, &file).map_err(|e| e.to_string())
+        });
+        Ok(Encoder { to, free, end, lost })
+    }
+}
+
+/* ------------------------------------------------------------------------------------------------ how the computer is doing */
+
+/// Windows may keep a background program on the small cores, three to four times slower: this asks for full speed for the
+/// process `id`.
+#[cfg(windows)]
+fn full_speed(id: u32) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, id: u32) -> isize;
+        fn SetProcessInformation(process: isize, class: i32, info: *const [u32; 3], size: u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(0x200, 0, id); // PROCESS_SET_INFORMATION
+        if h != 0 { SetProcessInformation(h, 4, &[1, 1, 0], 12); CloseHandle(h); } // ProcessPowerThrottling: execution speed, off
+    }
+}
+#[cfg(not(windows))]
+fn full_speed(_: u32) {}
+
+#[cfg(windows)]
+fn status(at: &Path) -> String {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(s: *mut [u64; 8]) -> i32;
+        fn GetDiskFreeSpaceExW(dir: *const u16, free: *mut u64, total: *mut u64, all: *mut u64) -> i32;
+    }
+    let (mut m, mut disk, mut x, mut y) = ([0u64; 8], 1u64 << 40, 0, 0);
+    m[0] = 64; // the size of the structure, a 32-bit number in front
+    let dir: Vec<u16> = at.ancestors().find(|p| p.is_dir()).unwrap_or(Path::new(".")).as_os_str().encode_wide().chain([0]).collect();
+    unsafe { GlobalMemoryStatusEx(&mut m); GetDiskFreeSpaceExW(dir.as_ptr(), &mut disk, &mut x, &mut y); }
+    format!("{{\"ram\":{},\"commit\":{},\"disk\":{}}}", m[2] >> 20, m[4] >> 20, disk >> 20)
+}
+#[cfg(not(windows))]
+fn status(_: &Path) -> String { "{\"ram\":1048576,\"commit\":1048576,\"disk\":1048576}".into() }
+
+fn main() {
+    full_speed(std::process::id());
+    if let Some(id) = std::env::args().nth(1).and_then(|v| v.parse().ok()) { full_speed(id); }
+    let cores = std::env::var("CPU_RENDERER_CORES").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| thread::available_parallelism().map_or(4, |n| n.get()));
+    let mut r = Renderer { crew: Crew::new(cores), pool: Vec::new(), acc: Vec::new(), files: HashMap::new(), times: std::env::var("CPU_RENDERER_TIMES").ok().map(|_| HashMap::new()) };
+    let (mut src, mut dst) = (io::stdin().lock(), io::stdout().lock());
+    let (mut enc, mut ending): (Option<Encoder>, Vec<Encoder>) = (None, Vec::new());
+    let (mut place, mut busy, mut told): (PathBuf, f64, Option<Instant>) = (std::env::current_dir().unwrap_or_default(), 0., None);
+    let mut blob: Vec<P4> = Vec::new(); // in fours, so that the data starts on a round address
+    let mut reply = |body: String, data: &[u8], place: &Path, now: bool| {
+        let s = if now || told.is_none_or(|t| t.elapsed().as_millis() > 500) { told = Some(Instant::now()); format!(",\"s\":{}", status(place)) } else { String::new() };
+        let head = format!("{{{body}{s},\"bytes\":{}}}", data.len());
+        let sent = dst.write_all(&(head.len() as u32).to_le_bytes()).and_then(|_| dst.write_all(head.as_bytes())).and_then(|_| dst.write_all(data)).and_then(|_| dst.flush());
+        if sent.is_err() { std::process::exit(0); }
+    };
+    reply(format!("\"ready\":\"processor, {cores} threads\""), &[], &place, true);
+    let mut size = [0u8; 4];
+    while src.read_exact(&mut size).is_ok() {
+        let mut head = vec![0u8; u32::from_le_bytes(size) as usize];
+        if src.read_exact(&mut head).is_err() { break; }
+        let m = J::parse(&head);
+        let n = m.get("bytes").us();
+        if blob.len() * 16 < n { blob = vec![[0.; 4]; (n + n / 4).div_ceil(16)]; }
+        let d = Bytes(blob.as_mut_ptr() as *mut u8);
+        if src.read_exact(unsafe { std::slice::from_raw_parts_mut(d.0, n) }).is_err() { break; }
+        let mut answer = || -> Result<(String, Vec<u8>, bool), String> {
+            let good = || Ok(("\"ok\":true".to_string(), Vec::new(), false));
+            while let Some(i) = ending.iter().position(|e| e.end.is_finished()) { ending.remove(i).end.join().unwrap_or(Err("The encoder's thread fell over".into()))?; }
+            match m.get("cmd").text() {
+                "open" => { place = Path::new(m.get("file").text()).parent().unwrap_or(Path::new(".")).to_path_buf(); enc = Some(Encoder::open(&m)?); good() }
+                "status" => Ok(("\"now\":true".into(), Vec::new(), true)),
+                "frame" => {
+                    let t = Instant::now();
+                    let Some(img) = r.draw(&m, d)? else { busy += t.elapsed().as_secs_f64(); return good() };
+                    let (w, h) = (m.get("w").us(), m.get("h").us());
+                    if m.get("sink").text() != "video" { return Ok(("\"ok\":true".into(), r.rgb(img, w, h, m.get("dither").or(1.) as f32), false)); }
+                    busy += t.elapsed().as_secs_f64();
+                    let e = enc.as_ref().ok_or("No file is open")?;
+                    let mut buf = e.free.recv().map_err(|_| "Encoder stopped")?;
+                    let t = Instant::now();
+                    r.nv12(img, w, h, &mut buf);
+                    let s = t.elapsed().as_secs_f64();
+                    busy += s;
+                    if let Some(q) = &mut r.times { *q.entry("to nv12".into()).or_default() += s; }
+                    e.to.send(Some(buf)).map_err(|_| "Encoder stopped")?;
+                    good()
+                }
+                "close" => {
+                    if let Some(e) = enc.take() { e.lost.store((m.get("lost").num() != 0.) as usize, SeqCst); let _ = e.to.send(None); ending.push(e); }
+                    good()
+                }
+                "settle" => {
+                    let all: Vec<_> = ending.drain(..).map(|e| e.end.join().unwrap_or(Err("The encoder's thread fell over".into()))).collect();
+                    for q in all { q?; }
+                    if let Some(q) = &mut r.times { eprintln!("{q:?}"); q.clear(); }
+                    Ok((format!("\"ok\":true,\"draw_seconds\":{:.3}", std::mem::take(&mut busy)), Vec::new(), false))
+                }
+                c => Err(format!("Unknown message {c}")),
+            }
+        };
+        match answer() {
+            Ok((body, data, now)) => reply(body, &data, &place, now),
+            Err(e) => reply(format!("\"error\":{}", quoted(&e)), &[], &place, false),
+        }
+    }
+}

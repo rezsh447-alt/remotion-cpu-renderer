@@ -1,0 +1,33 @@
+{
+  "name": "remotion-cpu-renderer",
+  "version": "0.1.0",
+  "description": "Renders Remotion compositions made of SVG and absolutely placed boxes on the processor, without a browser. Unofficial.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "bin": {"remotion-cpu-renderer": "bin/cli.mjs"},
+  "exports": {".": "./core/index.mjs"},
+  "files": ["bin", "core", "native/*.rs", "native/*.mjs", "NOTICE"],
+  "engines": {"node": ">=22.15"},
+  "scripts": {
+    "build": "node native/build.mjs",
+    "example": "node bin/cli.mjs film Example out/example.mp4 --entry=example/index.tsx",
+    "test": "node --test \"test/*.test.mjs\""
+  },
+  "dependencies": {
+    "bidi-js": "^1.1.0",
+    "color-name": "^2.1.1",
+    "d3-geo": "^3.1.2",
+    "esbuild": "^0.28.1",
+    "harfbuzzjs": "^1.6.4"
+  },
+  "peerDependencies": {
+    "react": ">=19",
+    "remotion": ">=4"
+  },
+  "devDependencies": {
+    "@fontsource/vazirmatn": "^5.3.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "remotion": "^4.0.548"
+  }
+}

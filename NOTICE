@@ -1,0 +1,10 @@
+Remotion CPU renderer
+
+This product includes software derived from the Madar renderer of the "Rattle" project:
+  Rattle, Copyright 2026 Anthropic PBC, licensed under the Apache License, Version 2.0.
+native/worker.rs and core/raster.mjs started from Madar's tile rasterizer (ocean/fast/v5). They have been changed: exact area
+coverage replaces its fixed sampling, the drawing was rewritten in Rust for the processor, and gradients, clips, layers, masks,
+blend modes, filters, images, text, NV12 output and a persistent process were added.
+
+Remotion (https://www.remotion.dev) is not part of this product: it is used from the project that is rendered, under its own
+license. This product is not made or endorsed by Remotion.
