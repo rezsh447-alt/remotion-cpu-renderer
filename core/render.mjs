@@ -164,15 +164,6 @@ export class Studio {
     }
   }
 
-  /** What can be heard in one frame: [{src, at, plain}], `at` in frames from the start of the file. */
-  sounds(program, frame) {
-    return this.exclusive(async () => {
-      const m = await this.threads.frame({url: program.url, frame, scale: 0.05});
-      this.threads.done(m.blob);
-      return m.sounds;
-    });
-  }
-
   /** Stills: returns [{frame, width, height, rgb, warnings}]; with `each(still)` they are handed over one by one. */
   stills(program, frames, {scale = 1, background, dither = 1, each} = {}) {
     return this.exclusive(async () => {
@@ -193,16 +184,17 @@ export class Studio {
 
   /** Renders frames [from, to) to a silent MP4. `blur` > 1 averages that many sub-frames over half a frame. With `cut` the
    *  film is made in pieces of so many frames: `file` is then a function of a piece's first and last frame, and pieces
-   *  that are there already are kept. */
+   *  that are there already are kept. Beside each piece lies a list of what is heard in its frames, `<piece>.json`; a piece
+   *  without it is made again. `sounds` of the result is that list for all frames. */
   video(program, file, {from = 0, to = program.frames, fps = program.fps, scale = 1, blur = 1, quality = 17, background, progress, cut} = {}) {
     return this.exclusive(async () => {
-      const start = performance.now(), total = to - from, warnings = new Map(), sounds = new Map(), size = {}, ms = [0, 0], name = (a, b) => path.resolve(typeof file === 'function' ? file(a, b - 1) : file);
+      const start = performance.now(), total = to - from, warnings = new Map(), sounds = new Array(total).fill(null), size = {}, ms = [0, 0], name = (a, b) => path.resolve(typeof file === 'function' ? file(a, b - 1) : file);
       const pieces = [];
       for (let a = from; a < to; a += cut || total) pieces.push({a, b: Math.min(to, a + (cut || total)), file: name(a, Math.min(to, a + (cut || total)))});
       fs.mkdirSync(path.dirname(pieces[0].file), {recursive: true});
       let first = 0, bytes = 0, drawn = 0, drawing = 0;
       const run = async () => {
-        const open = pieces.filter((p) => !(cut && fs.existsSync(p.file))), list = [], pending = [];
+        const open = pieces.filter((p) => !(cut && fs.existsSync(p.file) && fs.existsSync(`${p.file}.json`))), list = [], pending = [];
         for (const p of open) await discard(p.file);
         for (const p of open) for (let f = p.a; f < p.b; f++) for (let s = 0; s < blur; s++) list.push({f, s, p});
         let i = 0, done = total - open.reduce((n, p) => n + p.b - p.a, 0);
@@ -215,7 +207,7 @@ export class Studio {
             const {f, s, p} = list[i++], w = m.head;
             await this.fit();
             for (const t of m.warnings) if (!warnings.has(t)) warnings.set(t, f);
-            for (const q of m.sounds) if (!sounds.has(q.src)) sounds.set(q.src, {...q, frame: f});
+            if (!s) sounds[f - from] = m.sounds;
             ms[0] += m.ms[0];
             ms[1] += m.ms[1];
             bytes += m.blob.length;
@@ -230,7 +222,10 @@ export class Studio {
             if (f === p.a && !s) send({cmd: 'open', file: p.file, fps, quality, ...Object.assign(size, {w: w.w, h: w.h})});
             send({cmd: 'frame', sink: 'video', sub: s, subs: blur, ...w}, m.blob).then(() => this.threads.done(m.blob), () => {});
             if (drawer.drain) await Promise.race([drawer.drain, drawer.gone]);
-            if (f === p.b - 1 && s === blur - 1) send({cmd: 'close'});
+            if (f === p.b - 1 && s === blur - 1) {
+              if (cut) fs.writeFileSync(`${p.file}.json`, JSON.stringify(sounds.slice(p.a - from, p.b - from)));
+              send({cmd: 'close'});
+            }
             while (pending.length > 3) await take();
             if (s === blur - 1 && progress) progress(++done, total);
           }
@@ -252,16 +247,19 @@ export class Studio {
           this.say(`${e.message}. Trying again`);
         }
       }
+      if (cut) for (const p of pieces) JSON.parse(fs.readFileSync(`${p.file}.json`, 'utf8')).forEach((q, i) => (sounds[p.a - from + i] = q));
       const seconds = (performance.now() - start) / 1000, n = Math.max(1, drawn);
       return {files: pieces.map((p) => p.file), frames: total, drawn: drawn / blur, seconds: +seconds.toFixed(3), fps: +(drawn / blur / seconds).toFixed(1), start_seconds: +((first - start) / 1000).toFixed(3), ...size,
-        warnings: [...warnings].map(([t, f]) => `${t} (frame ${f})`), sounds: [...sounds.values()],
+        warnings: [...warnings].map(([t, f]) => `${t} (frame ${f})`), sounds,
         cpu_ms: {react: +(ms[0] / n).toFixed(1), geometry: +(ms[1] / n).toFixed(1)}, draw_ms: +((1000 * drawing) / n).toFixed(2), mb_per_frame: +(bytes / n / 2 ** 20).toFixed(2), threads: this.threads.count};
     });
   }
   async close() {
     await this.lock;
     await this.threads.close();
-    if (this._drawer) this._drawer.p.stdin.end();
+    if (!this._drawer) return;
+    this._drawer.p.stdin.end();
+    await this._drawer.gone;
   }
 }
 

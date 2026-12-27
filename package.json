@@ -11,7 +11,7 @@
   "scripts": {
     "build": "node native/build.mjs",
     "example": "node bin/cli.mjs film Example out/example.mp4 --entry=example/index.tsx",
-    "test": "node --test \"test/*.test.mjs\""
+    "test": "node --test --test-concurrency=1 \"test/*.test.mjs\""
   },
   "dependencies": {
     "bidi-js": "^1.1.0",

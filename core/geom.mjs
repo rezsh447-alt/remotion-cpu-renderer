@@ -179,6 +179,14 @@ export const rectPath = (x, y, w, h, rx = 0, ry = rx) => {
   return [M, x + rx, y, L, X - rx, y, C, X - a, y, X, y + b, X, y + ry, L, X, Y - ry, C, X, Y - b, X - a, Y, X - rx, Y,
     L, x + rx, Y, C, x + a, Y, x, Y - b, x, Y - ry, L, x, y + ry, C, x, y + b, x + a, y, x + rx, y, Z];
 };
+/** A box with a radius [x, y] for each corner, from the upper left one round. */
+export function roundPath(x, y, w, h, r) {
+  const [[a, b]] = r;
+  if (r.every((q) => q[0] === a && q[1] === b)) return rectPath(x, y, w, h, a, b);
+  const X = x + w, Y = y + h, [tl, tr, br, bl] = r, k = 1 - K;
+  return [M, x + tl[0], y, L, X - tr[0], y, C, X - tr[0] * k, y, X, y + tr[1] * k, X, y + tr[1], L, X, Y - br[1], C, X, Y - br[1] * k, X - br[0] * k, Y, X - br[0], Y,
+    L, x + bl[0], Y, C, x + bl[0] * k, Y, x, Y - bl[1] * k, x, Y - bl[1], L, x, y + tl[1], C, x, y + tl[1] * k, x + tl[0] * k, y, x + tl[0], y, Z];
+}
 export const pointsPath = (pts, close) => {
   const v = typeof pts === 'string' ? (pts.match(/[-+]?(?:\d*\.)?\d+(?:e[-+]?\d+)?/gi) || []).map(Number) : pts.flat();
   const out = [];

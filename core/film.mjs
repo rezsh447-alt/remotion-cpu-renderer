@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {CACHE, composition, HOME, ROOT} from './bundle.mjs';
 import {discard} from './render.mjs';
+import {mix, pieces, RATE} from './sound.mjs';
 
 const run = (cmd, args) => {
   const r = spawnSync(cmd, args, {encoding: 'utf8', windowsHide: true, maxBuffer: 2 ** 28});
@@ -13,11 +14,11 @@ const run = (cmd, args) => {
   return r.stdout;
 };
 const files = (dir, ok) => fs.readdirSync(dir, {withFileTypes: true, recursive: true}).filter((e) => e.isFile() && ok.test(e.name)).map((e) => path.join(e.parentPath, e.name)).sort();
-/** Changes with everything a finished piece depends on: the film's code, this renderer, and the pictures it may load. */
+/** Changes with everything a finished piece depends on: the film's code, this renderer, and the files it may load. */
 function fingerprint(program, choices, publicDir) {
   const h = crypto.createHash('sha256').update(program.hash).update(JSON.stringify(choices));
   for (const f of [...files(path.join(ROOT, 'core'), /\.mjs$/), ...files(path.join(ROOT, 'native'), /\.rs$/)]) h.update(fs.readFileSync(f));
-  if (fs.existsSync(publicDir)) for (const f of files(publicDir, /\.(png|jpe?g)$/i)) h.update(`${f}${fs.statSync(f).size}${fs.statSync(f).mtimeMs}`);
+  if (fs.existsSync(publicDir)) for (const f of files(publicDir, /./)) h.update(`${f}${fs.statSync(f).size}${fs.statSync(f).mtimeMs}`);
   return h.digest('hex').slice(0, 12);
 }
 /** True when process `id` runs, and did so at `time`: Windows gives the number of an ended process to the next one. */
@@ -49,7 +50,7 @@ function lock() {
 }
 /** Old programs, and pieces of renders that nobody took up again for three days, only take room on the disk. */
 function tidy(days = 3) {
-  for (const d of ['programs', 'pieces'].map((n) => path.join(CACHE, n)).filter((d) => fs.existsSync(d))) {
+  for (const d of ['programs', 'pieces', 'media'].map((n) => path.join(CACHE, n)).filter((d) => fs.existsSync(d))) {
     for (const f of fs.readdirSync(d).map((n) => path.join(d, n))) if (Date.now() - fs.statSync(f).mtimeMs > days * 864e5) fs.rmSync(f, {recursive: true, force: true});
   }
 }
@@ -71,29 +72,27 @@ export async function film(studio, id, out, {from = 0, to, scale = 1, quality = 
   const open = lock();
   try {
     tidy();
-    let track = null, note = '';
-    if (sound) track = {file: path.resolve(sound), at: from};
-    else if (sound === undefined) {
-      const heard = await studio.sounds(program, from);
-      if (heard.length > 1 || heard.some((s) => !s.plain)) throw new Error(`${id} plays ${heard.map((s) => s.src.replace('public:', '')).join(' and ')} in its own way: mix that first and give the mix, or ask for a silent film`);
-      if (heard.length) track = {file: path.resolve(publicDir, heard[0].src.replace(/^public:/, '')), at: heard[0].at};
-    }
+    let track = sound ? {file: path.resolve(sound), at: from / fps} : null, heard = track && [track.file];
     if (track && !fs.existsSync(track.file)) throw new Error(`There is no sound at ${track.file}`);
     const choices = {from, to, scale, quality, piece}, dir = path.join(CACHE, 'pieces', `${id}-${fingerprint(program, choices, publicDir)}`);
     fs.mkdirSync(dir, {recursive: true});
     for (const f of fs.readdirSync(dir)) if (/\.(part|log)$/.test(f)) await discard(path.join(dir, f.replace(/\.\w+$/, '')));
     const r = await studio.video(program, (a, b) => path.join(dir, `${String(a).padStart(6, '0')}-${String(b).padStart(6, '0')}.mp4`), {from, to, scale, quality, cut: piece, progress});
-    const more = r.sounds.filter((s) => !track || path.resolve(publicDir, s.src.replace(/^public:/, '')) !== track.file);
-    if (more.length && sound === undefined) note = `The film also plays ${more.map((s) => `${s.src.replace('public:', '')} (from frame ${s.frame})`).join(', ')}: that is not in the file`;
+    if (sound === undefined) {
+      const own = path.join(dir, 'sound.wav');
+      heard = await mix(pieces(r.sounds, fps), {frames: to - from, fps, publicDir, dir, file: own});
+      if (heard) track = {file: own, at: 0};
+    }
     const list = path.join(dir, 'list.txt'), part = `${out}.part`, dur = (to - from) / fps;
     fs.mkdirSync(path.dirname(out), {recursive: true});
     fs.writeFileSync(list, r.files.map((f) => `file '${path.basename(f)}'\n`).join(''));
-    run('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', list, ...(track ? ['-ss', (track.at / fps).toFixed(6), '-i', track.file, '-map', '0:v', '-map', '1:a', '-af', `apad,atrim=end=${dur.toFixed(6)}`, '-c:a', 'aac', '-b:a', '320k'] : ['-an']),
+    run('ffmpeg', ['-nostdin', '-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', list, ...(track ? ['-ss', track.at.toFixed(6), '-i', track.file, '-map', '0:v', '-map', '1:a', '-af', `apad,atrim=end=${dur.toFixed(6)}`, '-ar', String(RATE), '-c:a', 'aac', '-b:a', '320k'] : ['-an']),
       '-c:v', 'copy', '-movflags', '+faststart', '-f', 'mp4', part]);
     check(part, to - from, fps);
     fs.renameSync(part, out);
     fs.rmSync(dir, {recursive: true, force: true, maxRetries: 10, retryDelay: 200});
-    return {...r, file: out, seconds: +((performance.now() - start) / 1000).toFixed(1), length: dur, mb: +(fs.statSync(out).size / 2 ** 20).toFixed(1), sound: track && track.file, note};
+    delete r.sounds;
+    return {...r, file: out, seconds: +((performance.now() - start) / 1000).toFixed(1), length: dur, mb: +(fs.statSync(out).size / 2 ** 20).toFixed(1), sound: heard};
   } finally {
     open();
   }

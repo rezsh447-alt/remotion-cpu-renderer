@@ -1,0 +1,25 @@
+@layer base, extra;
+@layer extra { .order .b { color: blue; } }
+@layer base { .order .b { color: green; } .order p { font-size: 22px; } }
+.order .a { color: red; }
+.order #one { color: purple; }
+.panel {
+  padding: 10px; background: #eef;
+  & p { margin: 4px 0; &.x { color: #c00; } }
+  em { font-weight: 700; color: seagreen; }
+  > p:last-child { border-bottom: 3px solid #333; }
+}
+.vars { --size: calc(var(--gap) * 3); display: flex; gap: var(--gap); padding: var(--missing, 6px);
+  & i { width: var(--size); height: var(--size); background: var(--tone, tomato); }
+  & .last { --tone: rebeccapurple; }
+}
+.sib b + i { color: red; }
+.sib b ~ i { text-decoration: underline; }
+.sib i:nth-child(2n+1) { background: #ff0; }
+.sib :not(b):last-child { font-size: 30px; }
+.attr [title] { color: #06c; }
+.attr [data-kind~='big'] { font-size: 2rem; }
+.wide { color: red; }
+@media (min-width: 1000px) { .wide { color: green; } }
+@media (max-width: 1000px) { .wide { display: none; } }
+@supports (display: grid) and (not (-moz-orient: inline)) { .wide { font-size: 24px; } }

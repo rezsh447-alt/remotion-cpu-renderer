@@ -1,30 +1,48 @@
-/** Draws a tree of SVG elements (and the few HTML boxes films use) as commands for the drawing process. */
+/** Draws a tree of SVG elements and HTML boxes as commands for the drawing process: here is what SVG needs, and what both
+ *  have in common; html.mjs draws the boxes. */
 import fs from 'node:fs';
 import path from 'node:path';
 import {Cache} from './cache.mjs';
 import {parseColor} from './color.mjs';
+import {sheetOf} from './css.mjs';
+import {fileOf, frameAt, media, seekTo} from './media.mjs';
 import {dashed, ellipsePath, flatten, ID, inv, mul, parsePath, parseTransform, pointsPath, Poly, polyLength, rectPath, scaleOf, strange, stroke} from './geom.mjs';
+import {Boxes, grow, inked, mapBox, position, veiled} from './html.mjs';
+import {Layout} from './layout.mjs';
 import {Grow, Pass, TH, tidy, TW} from './raster.mjs';
 import {inOrder, layout} from './text.mjs';
+import {len, longhands, num, part, setView, split} from './values.mjs';
 
 const TOL = 0.08, FINE = 0.05;
 const INHERIT = ['fill', 'stroke', 'strokeWidth', 'strokeLinecap', 'strokeLinejoin', 'strokeMiterlimit', 'strokeDasharray', 'strokeDashoffset',
   'fillOpacity', 'strokeOpacity', 'fillRule', 'clipRule', 'color', 'fontFamily', 'fontSize', 'fontWeight', 'textAnchor', 'direction', 'visibility',
-  'paintOrder', 'letterSpacing', 'textAlign', 'lineHeight', 'WebkitTextStroke', 'textShadow', 'whiteSpace'];
+  'paintOrder', 'letterSpacing', 'textAlign', 'lineHeight', 'WebkitTextStroke', 'textShadow', 'whiteSpace',
+  'fontStyle', 'textTransform', 'textDecoration', 'textDecorationColor', 'textDecorationStyle', 'textDecorationThickness', 'textUnderlineOffset',
+  'WebkitTextFillColor', 'WebkitTextStrokeWidth', 'WebkitTextStrokeColor', 'listStyleType'];
 /** The other properties this file reads, and those that change nothing in a finished picture. One that is not here is
  *  reported, so that a picture never lacks something in silence. */
 const KNOWN = `children key ref id style d x y width height cx cy r rx ry x1 y1 x2 y2 points pathLength transform transformOrigin transformBox opacity
   filter clipPath mask maskUnits maskContentUnits clipPathUnits mixBlendMode isolation display href xlinkHref src viewBox preserveAspectRatio overflow position left right top bottom inset margin
-  background backgroundColor backgroundImage border borderRadius boxShadow objectFit pointerEvents userSelect willChange shapeRendering textRendering
-  imageRendering WebkitFontSmoothing xmlns role alt dy dx`;
-const KEYS = new Map([...KNOWN.split(/\s+/).map((k) => [k, 2]), ...INHERIT.map((k) => [k, 1])]);
+  background backgroundColor backgroundImage border borderRadius boxShadow objectFit objectPosition pointerEvents userSelect willChange shapeRendering textRendering
+  imageRendering WebkitFontSmoothing xmlns role alt dy dx
+  className hidden lang dir title tabIndex htmlFor target rel type draggable loading decoding crossOrigin srcSet sizes controls muted loop autoPlay playsInline preload
+  boxSizing minWidth maxWidth minHeight maxHeight aspectRatio zIndex flexGrow flexShrink flexBasis flexDirection flexWrap justifyContent justifyItems justifySelf
+  alignContent alignItems alignSelf order rowGap columnGap gridTemplateColumns gridTemplateRows gridTemplateAreas gridAutoColumns gridAutoRows gridAutoFlow
+  gridRowStart gridRowEnd gridColumnStart gridColumnEnd overflowX overflowY backgroundSize backgroundPosition backgroundRepeat backgroundClip backgroundAttachment
+  outline outlineWidth outlineStyle outlineColor outlineOffset translate rotate scale verticalAlign textOverflow WebkitLineClamp WebkitBoxOrient content contain
+  maskImage WebkitMaskImage WebkitMask maskSize maskPosition maskRepeat WebkitMaskSize WebkitMaskPosition WebkitMaskRepeat maskComposite WebkitMaskComposite maskMode maskClip maskOrigin
+  float columnCount columns writingMode cursor transition transitionProperty transitionDuration transitionTimingFunction transitionDelay transformStyle backfaceVisibility
+  perspectiveOrigin contentVisibility appearance WebkitAppearance resize touchAction WebkitTapHighlightColor WebkitTextSizeAdjust textSizeAdjust MozOsxFontSmoothing WebkitUserSelect
+  fontFeatureSettings fontVariationSettings fontKerning textWrap textWrapStyle textWrapMode overflowWrap wordWrap listStylePosition listStyleImage borderCollapse colorScheme accentColor scrollBehavior tabSize clear WebkitTextDecoration WebkitHyphens hyphens`.split(/\s+/);
+for (const s of ['Top', 'Right', 'Bottom', 'Left']) KNOWN.push(`padding${s}`, `margin${s}`, `border${s}Width`, `border${s}Style`, `border${s}Color`);
+for (const s of ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft']) KNOWN.push(`border${s}Radius`);
+const KEYS = new Map([...KNOWN.map((k) => [k, 2]), ...INHERIT.map((k) => [k, 1])]);
 const BLEND = {normal: 0, multiply: 1, screen: 2, overlay: 3, darken: 4, lighten: 5, 'color-dodge': 6, 'color-burn': 7, 'hard-light': 8, 'soft-light': 9,
   difference: 10, exclusion: 11, hue: 12, saturation: 13, color: 14, luminosity: 15, 'plus-lighter': 16};
 const SHAPES = new Set(['path', 'rect', 'circle', 'ellipse', 'line', 'polygon', 'polyline', 'text']);
 /** Filter steps that look further than their own pixel. */
 const FAR = new Set(['feGaussianBlur', 'feOffset', 'feDropShadow', 'feDisplacementMap', 'feMorphology', 'feDiffuseLighting', 'feSpecularLighting']);
 const HIDDEN = new Set(['defs', 'linearGradient', 'radialGradient', 'clipPath', 'mask', 'filter', 'pattern', 'symbol', 'marker', 'title', 'desc', 'style', 'metadata', 'script', 'composition']);
-const BOXES = new Set(['div', 'span', 'section', 'main', 'p', 'h1', 'h2', 'h3']);
 
 /** What is read of the elements that are not drawn themselves, and of filter steps. */
 const READS = new Map(Object.entries({
@@ -38,49 +56,13 @@ const READS = new Map(Object.entries({
 /** Values that change nothing, on properties that are not read. */
 const USUAL = {patternContentUnits: 'userSpaceOnUse', primitiveUnits: 'userSpaceOnUse', stitchTiles: 'noStitch', edgeMode: 'none'};
 
-/** Lengths in units that are not read here (10vw): reported at the end of the frame. */
-const odd = new Set();
-const num = (v, rel = 1, or = 0) => {
-  if (typeof v === 'number') return v;
-  if (v === undefined || v === null || v === '') return or;
-  const n = parseFloat(v);
-  if (Number.isNaN(n)) return or;
-  const s = String(v), c = s.charCodeAt(s.length - 1);
-  if (c === 37) return (n / 100) * rel;
-  if (c > 64 && !/(px|deg|turn)$/.test(s)) odd.add(s);
-  return n;
-};
-/** A length in a text of `size`: em counts in sizes of its letters. */
-const em = (v, size, or = 0) => (typeof v === 'string' && /\dem$/.test(v) ? parseFloat(v) * size : typeof v === 'string' && v.endsWith('rem') ? parseFloat(v) * 16 : num(v, 1, or));
 /** How light a letter's colour is, 1..8: browsers draw light letters heavier. Letters taller than about 256 px are plain shapes. */
 const lightness = (c) => 1 + (Math.round(255 * (0.2126 * c[0] ** 2.2 + 0.7152 * c[1] ** 2.2 + 0.0722 * c[2] ** 2.2) ** (1 / 2.2)) >> 5);
-const inked = (size) => size < 210;
-/** An opacity: outside 0..1 it is cut off, as in a browser. */
-const part = (v) => Math.min(1, Math.max(0, num(v, 1, 1)));
 const get = (p, k) => (p.style && p.style[k] !== undefined ? p.style[k] : p[k]);
 const refOf = (v) => {
   const m = typeof v === 'string' && v.match(/^url\(\s*['"]?#([^'")]+)['"]?\s*\)/);
   return m ? m[1] : null;
 };
-/** Splits at top-level commas or spaces, keeping brackets whole. */
-const split = (s, sep) => {
-  const out = [];
-  let depth = 0, cur = '';
-  for (const c of s) {
-    if (c === '(') depth++;
-    if (c === ')') depth--;
-    if (!depth && (sep === ',' ? c === ',' : /\s/.test(c))) {
-      if (cur.trim()) out.push(cur.trim());
-      cur = '';
-    } else cur += c;
-  }
-  if (cur.trim()) out.push(cur.trim());
-  return out;
-};
-
-/** HTML that stands in line with the text, and HTML that takes its place below what came before it. */
-const inline = (c) => typeof c === 'string' || c.t === 'span';
-const flows = (c) => typeof c !== 'string' && !HIDDEN.has(c.t) && !/^(absolute|fixed)$/.test((c.p.style || {}).position) && get(c.p, 'display') !== 'none';
 /** True when something inside blends with what lies behind it, and nothing on the way keeps that to itself. */
 const blending = new WeakMap(), set = (v) => v && v !== 'none' && v !== 'normal';
 function mixes(n) {
@@ -100,18 +82,6 @@ function polyBox(p) {
   for (let i = 0; i < p.n; i++) grow(b, p.x[i], p.y[i]);
   return b;
 }
-const grow = (b, x, y) => {
-  if (x < b[0]) b[0] = x;
-  if (y < b[1]) b[1] = y;
-  if (x > b[2]) b[2] = x;
-  if (y > b[3]) b[3] = y;
-};
-const mapBox = (m, [x0, y0, x1, y1]) => {
-  const b = [Infinity, Infinity, -Infinity, -Infinity];
-  for (const [x, y] of [[x0, y0], [x1, y0], [x0, y1], [x1, y1]]) grow(b, m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
-  return b;
-};
-
 const lutCache = new Cache(2000);
 /** 256 premultiplied colours for a list of [offset, r, g, b, a] stops. CSS gradients blend premultiplied colours. */
 function lutFor(stops, css) {
@@ -211,8 +181,10 @@ const store = {data: new Grow(Uint8Array, 1 << 20), segs: new Grow(Int16Array, 5
 const TWO = new Set(['feComposite', 'feBlend', 'feDisplacementMap']), NONE = new Set(['feTurbulence', 'feFlood']);
 
 /** Collects the passes, filter steps and data of one frame. */
-export class Frame {
+export class Frame extends Boxes {
   constructor(width, height, scale = 1, publicDir = '') {
+    super();
+    this.layout = new Layout(this);
     this.publicDir = publicDir;
     this.files = new Map();
     this.scale = scale;
@@ -319,18 +291,28 @@ export class Frame {
   }
 
   /** Draws the whole tree and returns the message for the drawing process. `room(n)` gives n bytes to write into. */
-  render(tree, background, room = (n) => new Uint8Array(n)) {
-    const nodes = Array.isArray(tree) ? tree : [tree];
+  render(tree, background, room = (n) => new Uint8Array(n), css = '') {
+    let nodes = Array.isArray(tree) ? tree : [tree], base = {};
+    setView(this.width, this.height);
+    const more = [], look = (list) => {
+      for (const n of list) if (typeof n !== 'string') n.t === 'style' ? more.push(n.c.join('')) : look(n.c);
+    };
+    look(nodes);
+    if (css || more.length) {
+      const {sheet, said} = sheetOf([css, ...more].join('\n'), this.width, this.height), page = sheet.apply(nodes);
+      said.forEach((t) => this.warn(t));
+      nodes = page.nodes;
+      page.page.forEach((q, i) => (base = this.inherit({t: i ? 'body' : 'html', p: {}, c: []}, longhands(q), base, true)));
+    }
     this.collect(nodes);
     const main = this.alloc(this.w, this.h), pass = new Pass(this.w, this.h, 0, 0, this.segs);
-    const st = {pass, m: [this.scale, 0, 0, this.scale, 0, 0], s: {}, alpha: 1, box: {x: 0, y: 0, w: this.width, h: this.height}};
+    const st = {pass, m: [this.scale, 0, 0, this.scale, 0, 0], s: base, alpha: 1, box: {x: 0, y: 0, w: this.width, h: this.height}};
     if (background) this.rect(st, 0, 0, this.width, this.height, background);
-    for (const n of nodes) this.node(n, st);
+    // a composition stands in a column, as in Remotion's own page
+    this.inside(this.layout.root(nodes, base, st.box, {display: 'flex', flexDirection: 'column'}), st);
     this.close(pass, main);
     for (const t of strange) this.warn(`transform ${t}() is not drawn`);
-    for (const v of odd) this.warn(`the length ${v} is read as ${parseFloat(v)}`);
     strange.clear();
-    odd.clear();
     const {bytes, segs} = this, luts = (bytes.n + 15) & ~15, edges = luts + 4096 * Math.max(1, this.luts.size), blob = room(edges + 2 * segs.n);
     blob.set(bytes.view());
     for (const {index, data} of this.luts.values()) new Float32Array(blob.buffer, blob.byteOffset + luts + 4096 * index, 1024).set(data);
@@ -350,12 +332,43 @@ export class Frame {
       for (const k in q) {
         const c = KEYS.get(k);
         if (c === 1) put(k, q[k]);
-        else if (!c && q[k] !== undefined && q[k] !== null && q[k] !== false && !/^(data-|aria-|on[A-Z])/.test(k)) this.warn(`${k} is not drawn`);
+        else if (!c && q[k] !== undefined && q[k] !== null && q[k] !== false && !/^(data-|aria-|on[A-Z]|--|Moz|ms[A-Z])/.test(k) && !/^(none|normal|auto|initial|unset|0|0s|0px)$/.test(q[k])) this.warn(`${k} is not drawn`);
       }
     };
     read(p);
     if (p.style) read(p.style);
     return out;
+  }
+
+  /** The inherited style of an HTML element whose own style in long names is `css`. Lengths that count in the size of the
+   *  letters are worked out here: what is inside inherits the result. */
+  inherit(n, css, s, quiet = false) {
+    const before = quiet && this.warnings;
+    if (quiet) this.warnings = new Set();
+    const {fill, stroke, width, height, x, y, transform, ...p} = n.p, out = {...this.style(n.t === 'svg' ? {...n.p, style: css} : {...p, style: css}, s)}, up = len(s.fontSize, 16, 16) ?? 16;
+    if (quiet) this.warnings = before;
+    for (const k in css) if (/^(initial|unset|revert|revert-layer)$/.test(css[k]) && KEYS.get(k) === 1) out[k] = css[k] === 'initial' ? undefined : s[k];
+    if (css.fontSize !== undefined && typeof out.fontSize === 'string') out.fontSize = {'xx-small': 9, 'x-small': 10, small: 13, medium: 16, large: 18, 'x-large': 24, 'xx-large': 32, smaller: up / 1.2, larger: up * 1.2}[out.fontSize] ?? len(out.fontSize, up, up) ?? up;
+    const size = len(out.fontSize, up, up) ?? 16;
+    if (typeof out.letterSpacing === 'string') out.letterSpacing = len(out.letterSpacing, size, size) || 0;
+    if (typeof out.lineHeight === 'string' && !/^[\d.]+$/.test(out.lineHeight) && out.lineHeight !== 'normal') out.lineHeight = `${len(out.lineHeight, size, size) ?? size * 1.2}px`;
+    if (/^currentcolor$/i.test(out.color)) out.color = s.color;
+    if (n.p.dir && css.direction === undefined) out.direction = n.p.dir;
+    if (out.fontWeight === 'bolder') out.fontWeight = (s.fontWeight || 400) >= 600 ? 900 : 700;
+    if (out.fontWeight === 'lighter') out.fontWeight = (s.fontWeight || 400) >= 600 ? 400 : 100;
+    return out;
+  }
+  /** Width, height and their ratio of an element that is a picture. */
+  natural(n) {
+    if (n.t === 'svg') {
+      const v = String(n.p.viewBox || '').split(/[\s,]+/).map(Number), w = len(n.p.width), h = len(n.p.height), r = v[2] > 0 && v[3] > 0 ? v[2] / v[3] : w > 0 && h > 0 ? w / h : undefined;
+      return [w ?? (r ? undefined : 300), h ?? 150, r];
+    }
+    const q = this.pixels(n.p.src);
+    return q ? [q[0], q[1], q[0] / q[1]] : [n.t === 'video' || n.t === 'canvas' ? 300 : 0, n.t === 'video' || n.t === 'canvas' ? 150 : 0, undefined];
+  }
+  inverse(m) {
+    return inv(m);
   }
 
   /** Reports what a definition says and this file does not read. */
@@ -367,38 +380,38 @@ export class Frame {
 
   node(n, st) {
     if (typeof n === 'string') return;
-    if (HIDDEN.has(n.t)) return void (n.t === 'style' && this.warn('<style>: style sheets are not read'));
+    if (HIDDEN.has(n.t)) return;
     const own = this.scopes.get(n), outer = this.ids;
     if (own) this.ids = own;
     this.draw(n, st);
     this.ids = outer;
   }
+  /** `st.lay`: the placed box of an HTML element. */
   draw(n, st) {
-    const p = n.p, show = get(p, 'display');
-    if (show === 'none') return;
-    if (show && /flex|grid|table|list|contents/.test(show)) this.warn(`display: ${show} is drawn as a plain box`);
+    const b = st.lay, p = b ? {...n.p, style: b.css} : n.p;
+    if (get(p, 'display') === 'none') return;
     const alpha = part(get(p, 'opacity'));
     if (alpha <= 0) return;
-    const html = BOXES.has(n.t) || n.t === 'img' || (n.t === 'svg' && !st.svg), s = this.style(p, st.s);
-    let m = st.m, box = st.box, hold = st.hold;
-    if (html) {
-      box = this.place(n, {...st, s});
-      const t = get(p, 'transform'), moves = t && t !== 'none';
-      if (moves) m = this.about(m, t, get(p, 'transformOrigin') || '50% 50%', box);
-      if (moves || get(p, 'filter') || (p.style && p.style.position && p.style.position !== 'static')) hold = box;
+    const s = b ? b.s : this.style(p, st.s);
+    let m = st.m, box = st.box;
+    if (b) {
+      box = {x: b.X, y: b.Y, w: b.w, h: b.h};
+      m = this.moved(b, m);
     } else {
       const t = get(p, 'transform');
       if (t) m = get(p, 'transformOrigin') ? this.about(m, t, get(p, 'transformOrigin'), {x: 0, y: 0, w: this.width, h: this.height}, n, st) : mul(m, parseTransform(t));
     }
     if (!(Math.abs(m[0] * m[3] - m[1] * m[2]) > 1e-12)) return;
-    const next = {...st, m, box, hold, s, flow: 0}, pass = st.pass;
+    // a word that grows in its line keeps standing on whole pixels, as the line does
+    const rest = m === st.m ? st.rest : b && /^inline/.test(b.css.display || '') ? st.rest ?? this.upright(st.m) : undefined;
+    const next = {...st, m, box, s, rest}, pass = st.pass, veil = b && veiled(b.css);
     const clipBefore = pass.clip, clip = get(p, 'clipPath'), filter = get(p, 'filter'), mask = refOf(get(p, 'mask')), mode = get(p, 'mixBlendMode'), blend = BLEND[mode] || 0;
     if (mode && BLEND[mode] === undefined) this.warn(`mixBlendMode ${mode} is not drawn`);
     if (clip && clip !== 'none') this.clip(clip, n, next);
     const filtered = filter && filter !== 'none';
     // what is clipped as a group keeps the blending inside it to itself, as in a browser
-    const alone = ((clip && clip !== 'none') || get(p, 'isolation') === 'isolate' || (html && set(get(p, 'transform')))) && n.c.length && mixes(n);
-    const layer = mask || blend || alone || (alpha < 1 && !filtered && !(SHAPES.has(n.t) && this.single(n, next)));
+    const alone = ((clip && clip !== 'none') || get(p, 'isolation') === 'isolate' || (b && m !== st.m)) && n.c.length && mixes(n);
+    const layer = mask || veil || blend || alone || (alpha < 1 && !filtered && !(SHAPES.has(n.t) && this.single(n, next)));
     const inner = {...next, alpha: layer || filtered ? 1 : alpha};
     if (layer) pass.begin();
     const before = pass.clip;
@@ -406,6 +419,7 @@ export class Frame {
     if (filtered) this.filtered(n, inner, String(filter), layer ? 1 : alpha);
     else this.content(n, inner);
     if (mask) this.mask(mask, n, next);
+    if (veil) this.veil(b, next);
     if (layer) {
       pass.clip = before;
       pass.end(alpha, blend);
@@ -426,31 +440,42 @@ export class Frame {
       box = {x: b[0], y: b[1], w: b[2] - b[0], h: b[3] - b[1]};
     }
     const x = box.x + num(ox, box.w), y = box.y + num(oy, box.h);
-    const css = String(t).replace(/translate(X|Y)?\(([^)]*)\)/g, (_, a, v) => `translate${a || ''}(${split(v, ',').map((q, i) => num(q, a === 'Y' || i ? box.h : box.w)).join(',')})`);
+    const css = String(t).replace(/translate(X|Y|3d)?\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/g, (_, a, v) => `translate${a === '3d' ? '' : a || ''}(${split(v, ',').slice(0, 2).map((q, i) => num(q, a === 'Y' || i ? box.h : box.w)).join(',')})`);
     return mul(mul(mul(m, [1, 0, 0, 1, x, y]), parseTransform(css)), [1, 0, 0, 1, -x, -y]);
   }
 
   content(n, st) {
     const t = n.t, p = n.p;
+    if (st.lay) return this.paintBox(st.lay, st);
     if (SHAPES.has(t)) {
       if (st.s.visibility === 'hidden') return;
       if (t === 'text') return this.text(n, st);
       return this.shape(this.ops(n, st), p.pathLength ? {...st, pathLength: num(p.pathLength)} : st);
     }
-    if (t === 'g' || t === 'a' || t === 'switch' || t === 'foreignObject') for (const c of n.c) this.node(c, st);
-    else if (t === 'svg') this.svg(n, st);
+    if (t === 'g' || t === 'a' || t === 'switch') for (const c of n.c) this.node(c, st);
+    else if (t === 'foreignObject') {
+      const {pass} = st, before = pass.clip, at = {x: num(p.x), y: num(p.y), w: num(p.width, st.box.w), h: num(p.height, st.box.h)};
+      if (get(p, 'overflow') !== 'visible') this.clipRect(pass, st.m, at);
+      this.inside(this.layout.root(n.c, st.s, at), {...st, svg: false, box: at});
+      pass.clip = before;
+    } else if (t === 'svg') this.svg(n, st);
     else if (t === 'use') {
       const target = this.find(String(p.href || p.xlinkHref || '').slice(1));
       if (!target) return this.warn(`use: no element ${p.href || p.xlinkHref}`);
       const q = {...st, m: mul(st.m, [1, 0, 0, 1, num(p.x), num(p.y)])};
       if (target.t === 'symbol') this.svg({...target, p: {...target.p, width: p.width ?? target.p.width, height: p.height ?? target.p.height}}, q);
       else this.node(target, q);
-    } else if (BOXES.has(t)) this.html(n, st);
-    else if (t === 'img') {
-      const o = String(get(p, 'objectFit') || 'fill');
-      this.picture(p.src, st.box, o === 'cover' ? 'xMidYMid slice' : o === 'contain' ? 'xMidYMid meet' : 'none', st);
     } else if (t === 'image') this.picture(p.href || p.xlinkHref, {x: num(p.x), y: num(p.y), w: num(p.width, st.box.w, NaN), h: num(p.height, st.box.h, NaN)}, p.preserveAspectRatio || 'xMidYMid meet', st);
     else this.warn(`<${t}> is not drawn`);
+  }
+
+  /** What an element shows that is a picture: an SVG drawing, a picture file, a frame of a video. */
+  replaced(b, st) {
+    const {n, css} = b, q = {...st, lay: undefined};
+    if (n.t === 'svg') return this.svg({...n, p: {...n.p, style: css}}, q);
+    if (n.t !== 'img' && n.t !== 'video') return this.warn(`<${n.t}> is not drawn`);
+    const o = css.objectFit || 'fill', own = o === 'none' || o === 'scale-down' ? this.pixels(n.p.src) : null, small = own && (o === 'none' || (own[0] <= st.box.w && own[1] <= st.box.h));
+    this.picture(n.p.src, st.box, small ? 'own' : o === 'cover' ? 'xMidYMid slice' : o === 'fill' ? 'none' : 'xMidYMid meet', q, css.objectPosition ?? '50% 50%', n.t === 'video' ? Number(n.p['data-at'] || 0) : undefined, Number(n.p['data-clear'] || 0));
   }
 
   svg(n, st) {
@@ -466,7 +491,7 @@ export class Frame {
       m = mul(m, [sx, 0, 0, sy, mode.startsWith('none') ? -x * sx : ax * (box.w - w * sx) - x * sx, mode.startsWith('none') ? -y * sy : ay * (box.h - h * sy) - y * sy]);
       inner = {x, y, w, h};
     }
-    for (const c of n.c) this.node(c, {...st, m, svg: true, box: inner});
+    for (const c of n.c) this.node(c, {...st, m, svg: true, lay: undefined, box: inner});
     pass.clip = before;
   }
 
@@ -539,7 +564,7 @@ export class Frame {
     if (v === 'none' || v === 'transparent') return null;
     const id = refOf(v);
     if (!id) {
-      const c = parseColor(v === 'currentColor' ? st.s.color || '#000' : v);
+      const c = parseColor(/^currentcolor$/i.test(v) ? st.s.color || '#000' : v);
       if (!c) return void this.warn(`Unknown colour ${v}`);
       const a = c[3] * alpha;
       return a > 0 ? {index: st.pass.paint([0, c[0] * a, c[1] * a, c[2] * a, a]), opaque: a >= 1, ink: lightness(c)} : null;
@@ -716,7 +741,11 @@ export class Frame {
       } else if (e.t === 'use') {
         const u = this.find(String(e.p.href || e.p.xlinkHref || '').slice(1));
         if (u) add(u, mul(q, [1, 0, 0, 1, num(e.p.x), num(e.p.y)]), r);
-      } else if (BOXES.has(e.t) || e.t === 'svg' || e.t === 'img' || e.t === 'image') {
+      } else if (this.layout.boxes.has(e)) {
+        const b = mapBox(q, this.reach(this.layout.boxes.get(e)));
+        grow(out, b[0], b[1]);
+        grow(out, b[2], b[3]);
+      } else if (e.t === 'svg' || e.t === 'image' || e.t === 'foreignObject') {
         grow(out, -1e5, -1e5);
         grow(out, 1e5, 1e5);
       } else for (const c of e.c) add(c, q, r);
@@ -1074,6 +1103,7 @@ export class Frame {
   line(n, st) {
     const box = st.box || {w: this.width, h: this.height}, rtl = st.s.direction === 'rtl', list = [], ops = [], parts = [];
     const size = (s) => num(s.fontSize, 16, 16);
+    const em = (v, size) => len(v, size, size) || 0;
     let go = {x: num(n.p.x, box.w), y: num(n.p.y, box.h), dx: em(n.p.dx, size(st.s)), dy: em(n.p.dy, size(st.s))};
     const read = (e, s) => {
       for (const c of e.c) {
@@ -1106,7 +1136,7 @@ export class Frame {
       const chunk = list.slice(i, j), seen = inOrder([...chunk], rtl), anchor = chunk[0].s.textAnchor || 'start';
       let left = 0, on = 0;
       for (const q of seen) {
-        q.L = layout(q.w, {family: q.s.fontFamily, weight: q.s.fontWeight, size: size(q.s), rtl: rtl || q.level % 2 === 1, spacing: em(q.s.letterSpacing, size(q.s)), scale: st.m ? scaleOf(st.m) : 1});
+        q.L = layout(q.w, {family: q.s.fontFamily, weight: q.s.fontWeight, italic: /italic|oblique/.test(q.s.fontStyle), size: size(q.s), rtl: rtl || q.level % 2 === 1, spacing: em(q.s.letterSpacing, size(q.s)), scale: st.m ? scaleOf(st.m) : 1});
         this.missing(q.L);
         q.left = left;
         left += q.L.width;
@@ -1152,26 +1182,45 @@ export class Frame {
     return {m: [m[0], m[1], m[2], m[3], m[4], m[5] + (on - y) * rest], ops: out};
   }
 
-  /** A PNG or JPEG file inside a box. */
-  picture(src, b, mode, st) {
-    // the project's own files first, then the pictures that came with the imported drawings
-    const name = String(src || '').replace(/^public:/, '').replace(/^file:\/\/\//, ''), file = path.resolve(this.publicDir, name), size = imageSize(file);
-    if (!size) return this.warn(`No PNG or JPEG at ${src}`);
-    const [w, h] = size;
+  fileOf(src) {
+    return fileOf(src, this.publicDir);
+  }
+  /** Width and height of a picture file, or null. */
+  pixels(src) {
+    if (!src) return null;
+    const file = this.fileOf(src), own = imageSize(file);
+    if (own) return own;
+    const m = media(file);
+    return m && m.w ? [m.w, m.h] : null;
+  }
+  /** A picture file inside a box; `spot` says which part of it when it does not fit. */
+  picture(src, b, mode, st, spot, at, clear) {
+    const size = this.pixels(src), file = this.fileOf(src);
+    if (!size) return this.warn(`No picture at ${String(src).slice(0, 80)}`);
+    const [w, h] = size, film = at === undefined ? null : media(file), i = film && film.times ? frameAt(film.times, at) : 0;
     if (Number.isNaN(b.w)) b.w = Number.isNaN(b.h) ? w : (b.h * w) / h;
     if (Number.isNaN(b.h)) b.h = (b.w * h) / w;
     let sx = b.w / w, sy = b.h / h;
-    if (mode !== 'none') sx = sy = mode.includes('slice') ? Math.max(sx, sy) : Math.min(sx, sy);
-    const m = mul(st.m, [sx, 0, 0, sy, b.x + (b.w - w * sx) / 2, b.y + (b.h - h * sy) / 2]);
+    if (mode === 'own') sx = sy = 1;
+    else if (mode !== 'none') sx = sy = mode.includes('slice') ? Math.max(sx, sy) : Math.min(sx, sy);
+    let [px, py] = position(spot || '50% 50%', b.w - w * sx, b.h - h * sy);
+    if (spot !== undefined) {
+      // in a page a picture lies on whole pixels
+      const k = this.scale, on = (v) => Math.floor(v * k + 0.5) / k, x = on(b.x + px), y = on(b.y + py);
+      [sx, sy] = [(on(b.x + px + w * sx) - x) / w, (on(b.y + py + h * sy) - y) / h];
+      [px, py] = [x - b.x, y - b.y];
+    }
+    const m = mul(st.m, [sx, 0, 0, sy, b.x + px, b.y + py]);
     // reduced by whole steps first, so that a small copy of a large picture stays clean
-    const k = Math.max(1, Math.floor(1 / Math.max(1e-6, scaleOf(m)))), key = `${file}*${k}`;
+    const k = Math.max(1, Math.floor(1 / Math.max(1e-6, scaleOf(m)))), key = `${file}*${k}*${film ? `${i}*${clear}` : ''}`;
     let t = this.files.get(key);
     if (!t) {
       // kept to the end of the frame: it may be asked for again
       const log = this.log;
       this.log = [];
       let off = this.alloc(w, h), W = w, H = h;
-      this.steps.push(['load', w, h, off, file]);
+      if (film) this.steps.push(['video', w, h, off, file, i, +seekTo(film.times, i).toFixed(6), [film.plain && (clear === 2 || film.w >= 1280 || film.h >= 720) ? 'setparams=colorspace=bt709' : '', film.filter].filter(Boolean).join(','), clear && film.alpha ? 1 : 0, clear && film.alpha ? film.decoder : '']);
+      else this.steps.push(['load', w, h, off, file]);
       if (k > 1) {
         [W, H] = [Math.ceil(w / k), Math.ceil(h / k)];
         const to = this.alloc(W, H);
@@ -1182,79 +1231,11 @@ export class Frame {
       this.files.set(key, (t = {off, W, H}));
     }
     const {pass} = st, back = mul([1 / k, 0, 0, 1 / k, 0, 0], inv(mul([1, 0, 0, 1, -pass.ox, -pass.oy], m)));
-    const x0 = Math.max(0, (b.x - (b.x + (b.w - w * sx) / 2)) / sx), y0 = Math.max(0, (b.y - (b.y + (b.h - h * sy) / 2)) / sy);
-    const edge = rectPath(x0, y0, Math.min(w, b.w / sx), Math.min(h, b.h / sy));
+    const x0 = Math.max(0, -px / sx), y0 = Math.max(0, -py / sy);
+    const edge = rectPath(x0, y0, Math.min(w, (b.w - px) / sx) - x0, Math.min(h, (b.h - py) / sy) - y0);
     pass.fill(pass.cover(flatten(edge, m, this.a.clear(), TOL)), this.image(pass, t.off, t.W, t.H, back, st.alpha ?? 1), false);
   }
 
-  /** The box of an HTML element. Absolute ones go by their insets; the others stand one below another, as wide as their
-   *  parent. A size that is not given is that of what is inside. */
-  place(n, st) {
-    const p = n.t === 'svg' ? {width: n.p.width, height: n.p.height, ...n.p.style} : n.p.style || {}, free = !flows(n), b = (free && st.hold) || st.box, at = st.box;
-    const has = (v) => v !== undefined && v !== null && !/auto|content/.test(v), [l, r, t, o] = ['left', 'right', 'top', 'bottom'].map((k) => (has(p[k]) ? p[k] : has(p.inset) ? p.inset : undefined));
-    let w = has(p.width) ? num(p.width, b.w) : b.w - (free ? num(l, b.w) + num(r, b.w) : 0), h = has(p.height) ? num(p.height, b.h) : b.h - (free ? num(t, b.h) + num(o, b.h) : 0);
-    const wide = has(p.width) || !free || (has(l) && has(r)), high = has(p.height) || (free && has(t) && has(o));
-    if (BOXES.has(n.t) && !(wide && high)) {
-      const q = this.extent(n, st, w);
-      if (!wide) w = Math.min(w, q.w);
-      if (!high) h = q.h;
-    }
-    if (!free) return {x: at.x + num(l, b.w), y: at.y + (st.flow || 0) + num(t, b.h), w, h};
-    return {x: has(l) ? b.x + num(l, b.w) : has(r) ? b.x + b.w - num(r, b.w) - w : at.x, y: has(t) ? b.y + num(t, b.h) : has(o) ? b.y + b.h - num(o, b.h) - h : at.y + (st.flow || 0), w, h};
-  }
-  /** Width and height of what a box holds, within `w`: its lines of text, or its boxes one below another. */
-  extent(n, st, w) {
-    const box = {x: 0, y: 0, w, h: 0}, q = {w: 0, h: 0};
-    if (n.c.some(inline)) return this.words(n, {...st, box}, box, true);
-    for (const c of n.c.filter(flows)) {
-      const inner = {...st, box, hold: box, flow: 0, s: this.style(c.p, st.s)}, b = this.place(c, inner);
-      q.w = Math.max(q.w, BOXES.has(c.t) && !(c.p.style && c.p.style.width) ? this.extent(c, inner, w).w : b.w);
-      q.h += b.h;
-    }
-    return q;
-  }
-
-  html(n, st) {
-    const p = n.p.style || {}, b = st.box, {pass} = st, before = pass.clip, r = this.corners(p.borderRadius, b);
-    const bg = p.background ?? p.backgroundColor, shade = p.boxShadow && p.boxShadow !== 'none' ? split(String(p.boxShadow), ',').reverse() : [];
-    for (const v of shade) if (!/\binset\b/.test(v)) this.shade(v, st, b, r);
-    if (bg) for (const g of split(String(bg), ',').reverse()) this.background(g, st, b, r);
-    if (p.background && p.backgroundImage) this.background(p.backgroundImage, st, b, r);
-    for (const v of shade) if (/\binset\b/.test(v)) this.shade(v, st, b, r);
-    if (p.border && p.border !== 'none') {
-      const [w, kind, c] = split(p.border, ' ');
-      if (kind !== 'solid') this.warn(`border ${kind} is drawn solid`);
-      this.shape(rectPath(b.x + num(w) / 2, b.y + num(w) / 2, b.w - num(w), b.h - num(w), ...r), {...st, s: {fill: 'none', stroke: c, strokeWidth: num(w)}});
-    }
-    if (p.overflow === 'hidden') this.clipRect(pass, st.m, {...b, r});
-    if (n.c.some(inline)) this.words(n, st, b);
-    else {
-      let flow = 0;
-      for (const c of n.c) {
-        const q = {...st, svg: false, flow};
-        this.node(c, q);
-        if (flows(c)) flow += this.place(c, {...q, s: this.style(c.p, st.s)}).h;
-      }
-    }
-    pass.clip = before;
-  }
-
-  /** Radii of a box's corners across and down; too large ones shrink together, as CSS says. */
-  corners(v, b) {
-    if (typeof v === 'string' && /[\s/]/.test(v.trim())) this.warn(`borderRadius ${v}: every corner gets the first radius`);
-    const x = num(v, b.w), y = num(v, b.h), k = Math.min(1, x > 0 ? b.w / (2 * x) : 1, y > 0 ? b.h / (2 * y) : 1);
-    return [x * k, y * k];
-  }
-  /** One shadow of a box, "x y blur spread colour": around it, never under it, or inside it when it says inset. */
-  shade(v, st, b, r) {
-    const a = split(v, ' ').filter((q) => q !== 'inset'), inside = /\binset\b/.test(v), ci = a.findIndex((q) => !/^[-+.\d]/.test(q));
-    const [dx, dy, blur = 0, more = 0] = a.filter((_, i) => i !== ci).map((q) => num(q)), e = inside ? -more : more, {pass} = st, before = pass.clip;
-    const own = rectPath(b.x, b.y, b.w, b.h, ...r), far = Math.abs(dx) + Math.abs(dy) + Math.abs(more) + 2 * blur + 10, all = rectPath(b.x - far, b.y - far, b.w + 2 * far, b.h + 2 * far, 0);
-    const it = rectPath(b.x + dx - e, b.y + dy - e, Math.max(0, b.w + 2 * e), Math.max(0, b.h + 2 * e), ...r.map((q) => (q > 0 ? Math.max(0, q + e) : 0))), ops = inside ? [...all, ...it] : it;
-    pass.clip = pass.addClip(pass.cover(flatten(inside ? own : [...all, ...own], st.m, this.a.clear(), TOL), !inside));
-    this.soft(ops, {...st, alpha: st.alpha ?? 1, s: {fill: ci < 0 ? st.s.color || '#000' : a[ci], fillRule: 'evenodd'}}, [b.x - far, b.y - far, b.x + b.w + far, b.y + b.h + far], (blur / 2) * scaleOf(st.m));
-    pass.clip = before;
-  }
   /** A shape blurred by `sg` pixels of the picture; `box` holds it in its own units. */
   soft(ops, st, box, sg) {
     const pad = 3 * sg + 2, e = mapBox(st.m, box), v = this.view(st.pass);
@@ -1265,160 +1246,9 @@ export class Frame {
     this.offscreen(st, r, f, st.alpha, (o) => this.shape(ops, {...o, ink: false}), (t, W, H) => this.blur(t, sg * f, sg * f, W, H));
   }
 
-  background(v, st, b, r) {
-    const f = v.match(/^(repeating-)?(linear|radial|conic)-gradient\((.*)\)$/s), ops = rectPath(b.x, b.y, b.w, b.h, ...r);
-    if (!f) return void (parseColor(v) ? this.shape(ops, {...st, s: {fill: v}}) : v === 'none' || this.warn(`background ${v.slice(0, 40)} is not drawn`));
-    const parts = split(f[3], ',');
-    let line = null, m = st.m, long = 1, turn;
-    if (f[2] === 'linear') {
-      let a = 180;
-      if (/^to /.test(parts[0])) a = {top: 0, right: 90, bottom: 180, left: 270}[parts.shift().slice(3)] ?? 135;
-      else if (/deg$|turn$/.test(parts[0])) a = parts[0].endsWith('turn') ? parseFloat(parts.shift()) * 360 : parseFloat(parts.shift());
-      const s = Math.sin((a * Math.PI) / 180), c = -Math.cos((a * Math.PI) / 180), len = (Math.abs(b.w * s) + Math.abs(b.h * c)) / 2, cx = b.x + b.w / 2, cy = b.y + b.h / 2;
-      line = [cx - s * len, cy - c * len, cx + s * len, cy + c * len];
-      long = 2 * len;
-    } else if (f[2] === 'conic') {
-      const a = /^(from|at)\b/.test(parts[0]) ? parts.shift() : '', at = split((a.split(/\bat\b/)[1] || '50% 50%').replace(/center/g, '50%'), ' ');
-      turn = (parseFloat((a.match(/from\s+([-+.\d]+)deg/) || [0, 0])[1]) || 0) / 360;
-      m = mul(m, [1, 0, 0, 1, b.x + num(at[0], b.w), b.y + num(at[1] ?? '50%', b.h)]);
-      long = 360;
-    } else {
-      let shape = 'ellipse', x = '50%', y = '50%', size = null;
-      if (!parseColor(split(parts[0], ' ')[0]) && !parts[0].startsWith('transparent')) {
-        const [a, at] = parts.shift().split(/\bat\b/), q = split((at || '50% 50%').replace(/center/g, '50%').replace(/left|top/g, '0%').replace(/right|bottom/g, '100%'), ' ');
-        [x, y = '50%'] = q;
-        if (/circle/.test(a)) shape = 'circle';
-        size = split(a, ' ').filter((e) => /^[\d.]/.test(e));
-      }
-      const cx = num(x, b.w), cy = num(y, b.h), fx = Math.max(cx, b.w - cx), fy = Math.max(cy, b.h - cy);
-      let rx = fx * Math.SQRT2, ry = fy * Math.SQRT2;
-      if (shape === 'circle') rx = ry = Math.hypot(fx, fy);
-      if (size && size.length) [rx, ry] = [num(size[0], b.w), num(size[1] ?? size[0], b.h)];
-      m = mul(m, [rx, 0, 0, ry, b.x + cx, b.y + cy]);
-      long = rx;
-    }
-    const place = (v) => (String(v).endsWith('%') ? num(v, 1) : num(v) / long);
-    const stops = parts.flatMap((q) => {
-      const a = split(q, ' '), c = a[0] === 'transparent' ? [0, 0, 0, 0] : parseColor(a[0]) || [0, 0, 0, 0];
-      return (a.length > 1 ? a.slice(1).map(place) : [null]).map((at) => [at, ...c]);
-    });
-    if (stops[0][0] === null) stops[0][0] = 0;
-    if (stops[stops.length - 1][0] === null) stops[stops.length - 1][0] = 1;
-    for (let i = 1; i < stops.length; i++) if (stops[i][0] === null) {
-      let j = i;
-      while (stops[j][0] === null) j++;
-      const a = stops[i - 1][0], d = (stops[j][0] - a) / (j - i + 1);
-      for (let e = i; e < j; e++) stops[e][0] = a + d * (e - i + 1);
-    }
-    for (let i = 1; i < stops.length; i++) stops[i][0] = Math.max(stops[i][0], stops[i - 1][0]);
-    // a repeating one starts again after its last colour
-    const [s0, s1] = [stops[0][0], stops[stops.length - 1][0]], again = f[1] && s1 > s0;
-    if (again && line) {
-      const [x1, y1, x2, y2] = line;
-      line = [x1 + (x2 - x1) * s0, y1 + (y2 - y1) * s0, x1 + (x2 - x1) * s1, y1 + (y2 - y1) * s1];
-      for (const s of stops) s[0] = (s[0] - s0) / (s1 - s0);
-    } else if (f[1]) this.warn(`${f[1]}${f[2]}-gradient is drawn once`);
-    const paint = this.gradient(st, stops, st.alpha ?? 1, m, line, {css: true, turn, spread: again && line ? 'repeat' : undefined});
-    st.pass.fill(st.pass.cover(flatten(ops, st.m, this.a.clear(), TOL)), paint.index, paint.opaque);
-  }
-
-  /** Inline text in a box: words with their own styles, wrapped and aligned, in the order of the bidirectional algorithm. */
-  words(n, st, b, measure = false) {
-    const items = [], rtl = st.s.direction === 'rtl';
-    const read = (e, s, p) => {
-      for (const c of e.c) {
-        if (typeof c !== 'string') {
-          const q = c.p.style || {}, own = this.style(c.p, s);
-          // a box in the line keeps its words together
-          if (q.display === 'inline-block' && c.c.every((v) => typeof v === 'string')) {
-            const w = c.c.join('').replace(/\s+/g, ' ').trim();
-            if (w) items.push({w, s: own, p: q});
-          } else read(c, own, q);
-        } else c.split(/(\s+)/).forEach((w) => w && items.push(/^\s+$/.test(w) ? {space: true, s, p: {}} : {w, s, p}));
-      }
-    };
-    read(n, st.s, {});
-    const size = (s) => num(s.fontSize, 16, 16), font = (s) => ({family: s.fontFamily, weight: s.fontWeight, size: size(s), rtl, spacing: em(s.letterSpacing, size(s)), scale: this.scale}), rows = [[]];
-    // a browser lays out in steps of 1/64 of a pixel: a width is rounded up to one, a margin or a place cut down
-    const one = this.scale, wide = (v) => Math.ceil(v * one * 64 - 1e-4) / one / 64, cut = (v) => Math.trunc(v * one * 64) / one / 64;
-    // room above and below the baseline: whole pixels of letters and a whole number of leading, as Chrome lays a line out
-    const room = (s, L) => {
-      const a = Math.round(L.ascent * one) / one, d = Math.round(L.descent * one) / one, v = s.lineHeight;
-      const h = v === undefined || v === 'normal' ? a + d : typeof v === 'number' || /^[\d.]+$/.test(v) ? v * size(s) : num(v, size(s)), lead = Math.floor(((h - a - d) / 2) * one) / one;
-      return {up: a + lead, down: h - a - lead};
-    };
-    let width = 0;
-    const once = st.s.whiteSpace === 'nowrap';
-    for (const i of items) {
-      const f = font(i.s);
-      i.L = layout(i.space ? ' ' : i.w, f);
-      this.missing(i.L);
-      Object.assign(i, room(i.s, i.L));
-      const mg = i.p && i.p.margin ? split(String(i.p.margin), ' ') : [], g = mg.length > 1 ? em(mg[1], f.size) : 0;
-      i.gap = cut(g);
-      i.width = wide(i.L.width) + 2 * i.gap;
-      if (!once && !i.space && width + i.width > b.w + 0.5 && rows[rows.length - 1].length) {
-        rows.push([]);
-        width = 0;
-      }
-      if (i.space && !rows[rows.length - 1].length) continue;
-      rows[rows.length - 1].push(i);
-      width += i.width;
-    }
-    const own = room(st.s, layout(' ', font(st.s))), lines = [];
-    let y = b.y, widest = 0;
-    for (let row of rows) {
-      while (row.length && row[row.length - 1].space) row.pop();
-      if (!row.length) continue;
-      const plain = row.every((i) => i.s === row[0].s && !i.gap && !i.p.transform && i.p.display !== 'inline-block');
-      if (plain && row.length > 1) {
-        const t = row.map((i) => (i.space ? ' ' : i.w)).join(''), L = layout(t, font(row[0].s));
-        row = [{...row[0], w: t, L, width: wide(L.width)}];
-      }
-      const w = row.reduce((a, i) => a + i.width, 0), up = Math.max(own.up, ...row.map((i) => i.up)), down = Math.max(own.down, ...row.map((i) => i.down));
-      lines.push({row, w, y, up});
-      widest = Math.max(widest, w);
-      y += up + down;
-    }
-    if (measure) return {w: widest, h: y - b.y};
-    for (const {row, w, y, up} of lines) {
-      const al = st.s.textAlign || (rtl ? 'right' : 'left');
-      let x = al === 'center' ? b.x + cut((b.w - w) / 2) : al === 'right' || (al === 'end') !== rtl ? b.x + b.w - w : b.x;
-      for (const i of inOrder(row, rtl)) {
-        if (!i.space) this.word(i, st, x + i.gap, y + up, {y: -i.up, h: i.up + i.down});
-        x += i.width;
-      }
-    }
-    return null;
-  }
   missing(L) {
     if (L.missing) this.warn(`No letter ${L.missing} in the film's fonts: import one that has it from @fontsource`);
     if (L.colour) this.warn(`${L.colour} has colours in a browser: it is drawn as a plain sign`);
     if (L.unread) this.warn(`The font ${L.unread} of Windows is not used here: import it from @fontsource`);
-  }
-
-  /** One word with its baseline at (x, y); `line` is the height of its box. The shadow is that of the letters without
-   *  their outline, and it lies on the outline when that is drawn first: so does Chrome. */
-  word(i, st, x, y, line) {
-    const box = {x: 0, y: line.y, w: i.L.width, h: line.h}, t = i.p.transform && parseTransform(i.p.transform);
-    // a word that is scaled or turned starts on a whole pixel
-    const px = (v) => Math.round(v * this.scale) / this.scale;
-    if (t && (t[0] !== 1 || t[1] || t[2] || t[3] !== 1)) [x, y] = [px(x), px(y + line.y) - line.y];
-    let m = mul(st.m, [1, 0, 0, 1, x, y]);
-    if (t) m = this.about(m, i.p.transform, i.p.transformOrigin || '50% 50%', box);
-    let {ops} = i.L;
-    const rest = this.upright(st.m);
-    if (rest && !m[1] && !m[2]) ({m, ops} = this.seat(m, 0, ops, i.L.marks, rest));
-    const [w, ...c] = i.s.WebkitTextStroke ? split(String(i.s.WebkitTextStroke), ' ') : [0];
-    const s = {fill: i.s.color || '#000', stroke: num(w) ? c.join(' ') : 'none', strokeWidth: num(w), strokeLinejoin: 'miter', paintOrder: i.s.paintOrder};
-    const k = scaleOf(m), q = {...st, m, s, alpha: st.alpha ?? 1, ink: inked(num(i.s.fontSize, 16, 16) * k)}, letters = {...s, stroke: 'none'}, first = String(s.paintOrder || '').trim().startsWith('stroke');
-    if (first) this.stroke(ops, q);
-    if (i.s.textShadow && i.s.textShadow !== 'none')
-      for (const d of split(String(i.s.textShadow), ',').reverse()) {
-        const a = split(d, ' '), ci = a.findIndex((v) => !/^[-+.\d]/.test(v)), l = a.filter((_, j) => j !== ci).map((v) => num(v));
-        this.soft(ops, {...q, m: mul([1, 0, 0, 1, l[0] * k, l[1] * k], m), s: {...letters, fill: ci < 0 ? i.s.color || '#000' : a[ci]}}, [box.x, box.y, box.x + box.w, box.y + box.h], ((l[2] || 0) / 2) * k);
-      }
-    this.shape(ops, {...q, s: letters});
-    if (!first) this.stroke(ops, q);
   }
 }

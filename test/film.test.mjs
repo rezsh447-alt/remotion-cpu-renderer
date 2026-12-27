@@ -41,7 +41,7 @@ test('a stopped film goes on where it was', async () => {
   const p = await small(), piece = (a, b) => path.join(dir, `piece_${a}-${b}.mp4`), options = {cut: 24};
   await assert.rejects(studio.video(p, piece, {...options, progress: (n) => n === 60 && studio.stop('Stopped by the test')}), /Stopped by the test/);
   studio.stopped = null;
-  assert.equal(fs.readdirSync(dir).filter((f) => f.startsWith('piece_')).length, 2);
+  assert.equal(fs.readdirSync(dir).filter((f) => /^piece_.*\.mp4$/.test(f)).length, 2);
   assert.equal((await studio.video(p, piece, options)).drawn, 48);
 });
 test('a lost drawing process is started again', async () => {

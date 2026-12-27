@@ -1,3 +1,5 @@
 node_modules/
 native/build/
 out/
+test/public/chrome/*.mp4
+test/public/chrome/*.webm

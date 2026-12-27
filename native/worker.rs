@@ -485,7 +485,64 @@ fn quoted(s: &str) -> String {
 
 /* ------------------------------------------------------------------------------------------------------------- drawing */
 
-struct Renderer { crew: Crew, pool: Vec<P4>, acc: Vec<P4>, files: HashMap<String, Vec<P4>>, times: Option<HashMap<String, f64>> }
+/// A video file that is being read forwards: `last` is its frame number `at`, the next ones are decoded ahead.
+struct Reel { key: String, at: usize, last: Vec<u8>, full: mpsc::Receiver<Vec<u8>>, back: mpsc::Sender<Vec<u8>>, child: Child, used: usize, over: bool }
+impl Reel {
+    fn open(key: String, a: &[J], size: usize) -> Result<Reel, String> {
+        let (file, from, filter, clear, decoder) = (a[1].text(), a[3].num(), a[4].text(), a[5].num() != 0., a[6].text());
+        let mut c = Command::new("ffmpeg");
+        c.args(["-nostdin", "-v", "error"]);
+        if !decoder.is_empty() { c.args(["-c:v", decoder]); }
+        if from > 0. { c.args(["-ss", &format!("{from:.6}")]); }
+        c.args(["-i", file, "-map", "0:v:0"]);
+        if !filter.is_empty() { c.args(["-vf", filter]); }
+        if !filter.contains("zscale") { c.args(["-sws_flags", "accurate_rnd+full_chroma_int"]); }
+        c.args(["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", if clear { "rgba" } else { "rgb24" }, "-"]);
+        let mut child = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("FFmpeg is needed on the PATH ({e})"))?;
+        full_speed(child.id());
+        let mut pipe = child.stdout.take().unwrap();
+        let ((to, full), (back, free)) = (mpsc::sync_channel::<Vec<u8>>(2), mpsc::channel::<Vec<u8>>());
+        thread::spawn(move || loop {
+            let mut b = free.try_recv().unwrap_or_default();
+            b.resize(size, 0);
+            if pipe.read_exact(&mut b).is_err() || to.send(b).is_err() { return; }
+        });
+        Ok(Reel { key, at: usize::MAX, last: Vec::new(), full, back, child, used: 0, over: false })
+    }
+}
+impl Drop for Reel { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
+#[derive(Default)]
+struct Reels { all: Vec<Reel> }
+impl Reels {
+    /// Brings frame a[2] of a file into the last of `all`. The same file may be open more than once, at different places.
+    fn serve(&mut self, a: &[J], w: usize, h: usize, now: usize) -> Result<(), String> {
+        let (i, clear) = (a[2].us(), a[5].num() != 0.);
+        let key = format!("{}|{}|{clear}", a[1].text(), a[4].text());
+        let far = |v: &Reel| if v.key != key || v.at == usize::MAX || v.at > i || (v.at < i && v.used == now) { usize::MAX } else { i - v.at };
+        let best = self.all.iter().enumerate().map(|(k, v)| (far(v), k)).min().filter(|b| b.0 <= 60);
+        let mut v = match best {
+            Some((_, k)) => self.all.remove(k),
+            None => {
+                self.all.retain(|v| v.used + 100 > now);
+                if self.all.len() >= 8 { self.all.remove(0); }
+                let mut v = Reel::open(key, a, w * h * if clear { 4 } else { 3 })?;
+                v.last = v.full.recv().map_err(|_| format!("{} could not be read", a[1].text()))?;
+                v.at = i;
+                v
+            }
+        };
+        while v.at < i {
+            // a file that ends early stays on its last picture
+            if !v.over { match v.full.recv() { Ok(b) => { let _ = v.back.send(std::mem::replace(&mut v.last, b)); } Err(_) => v.over = true } }
+            v.at += 1;
+        }
+        v.used = now;
+        self.all.push(v);
+        Ok(())
+    }
+}
+
+struct Renderer { crew: Crew, pool: Vec<P4>, acc: Vec<P4>, files: HashMap<String, Vec<P4>>, reels: Reels, count: usize, times: Option<HashMap<String, f64>> }
 impl Renderer {
     /// dst(x, y) = f(x, y) for a whole picture, rows shared out to all cores.
     fn each(&self, pool: Mem, dst: usize, w: usize, h: usize, f: &(dyn Fn(usize, usize) -> P4 + Sync)) {
@@ -612,6 +669,20 @@ impl Renderer {
                 }
                 self.pool[u(0)..u(0) + w * h].copy_from_slice(&self.files[&file]);
             }
+            // [w, h, to, file, frame, seconds to start from for it, filter, with transparency, decoder]
+            "video" => {
+                let (clear, dst) = (a[5].num() != 0., u(0));
+                self.reels.serve(a, w, h, self.count)?;
+                let v = self.reels.all.last().unwrap();
+                let (b, n) = (&v.last[..], if clear { 4 } else { 3 });
+                self.crew.run(h.div_ceil(8), &|k| for y in k * 8..(k * 8 + 8).min(h) {
+                    for (o, c) in pool.row_mut(dst + y * w, w).chunks_exact_mut(4).zip(b[y * w * n..(y + 1) * w * n].chunks_exact(n)) {
+                        let q = if clear { c[3] as f32 / 255. } else { 1. };
+                        for i in 0..3 { o[i] = c[i] as f32 * q / 255.; }
+                        o[3] = q;
+                    }
+                });
+            }
             "crop" => {
                 let (src, x0, y0, x1, y1) = (u(0), f(2) as i32, f(3) as i32, f(4) as i32, f(5) as i32);
                 self.each(pool, u(1), w, h, &|x, y| { let (i, j) = (x as i32, y as i32); if i >= x0 && j >= y0 && i < x1 && j < y1 { pool.get(src + y * w + x) } else { [0.; 4] } });
@@ -673,6 +744,7 @@ impl Renderer {
 
     /// Draws a picture; None while the sub-frames of one shutter opening are still being added up.
     fn draw(&mut self, m: &J, d: Bytes) -> Result<Option<Mem>, String> {
+        self.count += 1;
         let need = m.get("pool").us();
         if need > self.pool.len() {
             self.pool = Vec::new();
@@ -800,7 +872,7 @@ fn main() {
     full_speed(std::process::id());
     if let Some(id) = std::env::args().nth(1).and_then(|v| v.parse().ok()) { full_speed(id); }
     let cores = std::env::var("CPU_RENDERER_CORES").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| thread::available_parallelism().map_or(4, |n| n.get()));
-    let mut r = Renderer { crew: Crew::new(cores), pool: Vec::new(), acc: Vec::new(), files: HashMap::new(), times: std::env::var("CPU_RENDERER_TIMES").ok().map(|_| HashMap::new()) };
+    let mut r = Renderer { crew: Crew::new(cores), pool: Vec::new(), acc: Vec::new(), files: HashMap::new(), reels: Reels::default(), count: 0, times: std::env::var("CPU_RENDERER_TIMES").ok().map(|_| HashMap::new()) };
     let (mut src, mut dst) = (io::stdin().lock(), io::stdout().lock());
     let (mut enc, mut ending): (Option<Encoder>, Vec<Encoder>) = (None, Vec::new());
     let (mut place, mut busy, mut told): (PathBuf, f64, Option<Instant>) = (std::env::current_dir().unwrap_or_default(), 0., None);
@@ -848,6 +920,7 @@ fn main() {
                     good()
                 }
                 "settle" => {
+                    r.reels.all.clear();
                     let all: Vec<_> = ending.drain(..).map(|e| e.end.join().unwrap_or(Err("The encoder's thread fell over".into()))).collect();
                     for q in all { q?; }
                     if let Some(q) = &mut r.times { eprintln!("{q:?}"); q.clear(); }

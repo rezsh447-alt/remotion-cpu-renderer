@@ -83,11 +83,11 @@ test('whatever is not read is said', async () => {
   const say = async (body) => (await studio.stills(await bundle(`import React from 'react';\nimport '@fontsource/vazirmatn/400.css';\nexport default {width: 200, height: 100, fps: 24, frames: 1, draw: () => <div style={{position: 'absolute', width: 200, height: 100}}>${body}</div>};`, HOME, 'test'), [0], {dither: 0}))[0].warnings.join('; ');
   const svg = (body) => say(`<svg width={200} height={100}>${body}</svg>`);
   for (const [text, it] of [
-    [await say('<div style={{display: "flex"}}><div>a</div></div>'), /display: flex/], [await say('<div className="a" />'), /className/], [await say('<style>{".a { color: red }"}</style>'), /<style>/],
-    [await say('<div style={{width: "10vw", height: 5, border: "2px dashed red"}} />'), /border dashed.*the length 10vw is read as 10/], [await svg('<g style={{mixBlendMode: "plus-darker"}}><rect width={9} height={9} /></g>'), /mixBlendMode plus-darker/],
+    [await say('<div style={{backdropFilter: "blur(4px)"}}>a</div>'), /backdropFilter/], [await say('<div style={{animation: "spin 1s"}} />'), /animation/], [await say('<style>{"@container (width > 9px) { b { color: red } }"}</style>'), /@container/],
+    [await say('<div style={{perspective: 500, columnCount: 2}} />'), /columns are not read/], [await svg('<g style={{mixBlendMode: "plus-darker"}}><rect width={9} height={9} /></g>'), /mixBlendMode plus-darker/],
     [await svg('<radialGradient id="a" fr="0.2"><stop stopColor="red" /></radialGradient><rect width={9} height={9} fill="url(#a)" />'), /fr of <radialGradient>/],
     [await svg('<filter id="a"><feFlood floodColor="red" x={0} width={5} /></filter><rect width={9} height={9} filter="url(#a)" />'), /x of <feFlood>.*width of <feFlood>/],
-    [await svg('<text y={50} fontStyle="italic">a</text>'), /fontStyle/], [await svg('<video />'), /<video>/],
+    [await say('<canvas />'), /<canvas>/], [await svg('<video />'), /<video>/],
   ]) assert.match(text, it);
   assert.equal(await svg('<filter id="a" primitiveUnits="userSpaceOnUse"><feTurbulence baseFrequency="0.1" stitchTiles="noStitch" /></filter><rect width={9} height={9} filter="url(#a)" /><text y={50} letterSpacing="0.1em">a</text>'), '');
 });

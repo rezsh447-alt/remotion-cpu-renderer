@@ -58,8 +58,8 @@ try {
         const fps = (n - before.n) / ((t - before.t) / 1000);
         console.log(`${n}/${all}  ${fps.toFixed(1)} frames/s  ${clock((all - n) / fps)} left`);
       }});
-    for (const w of [...r.warnings, r.note].filter(Boolean)) console.log(`! ${w}`);
-    console.log(`${out}: ${r.w}x${r.h}, ${r.frames} frames, ${r.length.toFixed(1)} s, ${r.mb} MB, sound: ${r.sound ? path.basename(r.sound) : 'none'}; made in ${clock(r.seconds)}`);
+    for (const w of r.warnings) console.log(`! ${w}`);
+    console.log(`${out}: ${r.w}x${r.h}, ${r.frames} frames, ${r.length.toFixed(1)} s, ${r.mb} MB, sound: ${r.sound ? r.sound.map((f) => path.basename(f)).join(', ') : 'none'}; made in ${clock(r.seconds)}`);
   } else if (what === 'stills' && out) {
     const program = await composition(id, from), said = new Set();
     fs.mkdirSync(out, {recursive: true});
