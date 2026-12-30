@@ -16,11 +16,11 @@ after(async () => {
   await studio.close();
   fs.rmSync(dir, {recursive: true, force: true});
 });
-// a canvas that is painted on; a turn in space over some frames only; a mistake
+// a canvas that is painted on; columns over some frames only; a mistake
 fs.writeFileSync(entry, `import React from 'react';
 import {AbsoluteFill, Composition, registerRoot, useCurrentFrame} from 'remotion';
 const Later = () => { const r = React.useRef(null); React.useLayoutEffect(() => { const c = r.current.getContext('2d'); c.fillStyle = '#0000ff'; c.fillRect(0, 0, 64, 64); }, []); return <AbsoluteFill style={{background: '#ff0000'}}><canvas ref={r} width={64} height={64} /></AbsoluteFill>; };
-const Some = () => { const f = useCurrentFrame(); return <AbsoluteFill style={{background: '#008000'}}>{f >= 10 && f < 13 ? <div style={{width: 50, height: 50, background: 'white', transform: 'perspective(100px) rotateY(60deg)'}} /> : null}</AbsoluteFill>; };
+const Some = () => { const f = useCurrentFrame(); return <AbsoluteFill style={{background: '#008000'}}>{f >= 10 && f < 13 ? <div style={{width: 50, height: 50, background: 'white', columnCount: 2}} /> : null}</AbsoluteFill>; };
 const Wrong = () => { throw new Error('a mistake of mine'); };
 registerRoot(() => <>{Object.entries({Later, Some, Wrong}).map(([id, c]) => <Composition key={id} id={id} component={c} width={64} height={64} fps={30} durationInFrames={24} />)}</>);`);
 const seen = (file, n, x = 32, y = 32) => {
@@ -32,7 +32,7 @@ const o = {entry, publicDir};
 test('without help the film is made and says what is missing', async () => {
   const r = await film(studio, 'Some', path.join(dir, 'a.mp4'), {...o, browserHelp: 'never'});
   assert.deepEqual([seen(r.file, 5), r.warnings.length], [[0, 4, 0], 1]);
-  assert.match(r.warnings[0], /perspective.*drawn flat/);
+  assert.match(r.warnings[0], /columns are not read/);
   await assert.rejects(film(studio, 'Later', path.join(dir, 'a2.mp4'), {...o, browserHelp: 'never'}), /canvas/);
 });
 test('a film that paints on a canvas is made by Remotion', {skip}, async () => {

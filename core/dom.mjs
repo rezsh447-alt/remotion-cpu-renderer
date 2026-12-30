@@ -2,7 +2,7 @@
  *  Whatever else a real page could do says that it needs a browser. */
 import {find, media as answers} from './css.mjs';
 import {flatten, ID, Poly, polyLength} from './geom.mjs';
-import {mapBox} from './html.mjs';
+import {covered} from './space.mjs';
 import {parseHtml, styleOf} from './markup.mjs';
 import {fileOf, media} from './media.mjs';
 import {arrive, PLACE} from './remote.mjs';
@@ -507,17 +507,13 @@ function pageOf(e) {
 function where(e) {
   const p = pageOf(e), q = p?.of.get(e[OWN]) ?? p?.of.get(e.key);
   if (!q) return null;
-  const {f} = p, matrix = (b) => {
-    const list = [];
-    for (let k = b; k; k = k.up) if (k.n) list.unshift(k);
-    return list.reduce((m, k) => f.moved(k, m, true), ID);
-  };
+  const {f} = p, on = (b, q) => covered(f.stand(b), q) || [0, 0, 0, 0];
   if (q.line) {
     const [x, y, r, b] = q.line, hold = q.up.out ? q.up : q.up.hold || q.up;
-    return {seen: mapBox(matrix(q.up), q.line), w: r - x, h: b - y, left: x - hold.X, top: y - hold.Y};
+    return {seen: on(q.up, q.line), w: r - x, h: b - y, left: x - hold.X, top: y - hold.Y};
   }
   const {box: b} = q, hold = b.hold || b, bd = hold.bd || [0, 0, 0, 0], inner = {w: b.w - b.bd[1] - b.bd[3], h: b.h - b.bd[0] - b.bd[2]};
-  return {box: b, seen: mapBox(matrix(b), [b.X, b.Y, b.X + b.w, b.Y + b.h]), w: b.w, h: b.h, left: b.X - hold.X - bd[3], top: b.Y - hold.Y - bd[0], inner, full: () => {
+  return {box: b, seen: on(b, [b.X, b.Y, b.X + b.w, b.Y + b.h]), w: b.w, h: b.h, left: b.X - hold.X - bd[3], top: b.Y - hold.Y - bd[0], inner, full: () => {
     // how far what is in it reaches, with its own padding at the end
     const x0 = b.X + b.bd[3], y0 = b.Y + b.bd[0], rtl = b.s.direction === 'rtl';
     let [w, h] = [inner.w, inner.h];

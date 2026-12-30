@@ -1,8 +1,9 @@
 /** Draws the boxes that core/layout.mjs has placed: shadows, backgrounds, borders, lines of text, and what covers what. */
 import {mixer, parseColor, wide} from './color.mjs';
 import {fitGap, gaps, pieces, ruler} from './decor.mjs';
-import {fitting, flatten, ID, mul, parseTransform, Poly, rectPath, roundPath, scaleOf} from './geom.mjs';
+import {fitting, flatten, ID, lift, mul, mul4, parseTransform, Poly, rectPath, roundPath, scaleOf} from './geom.mjs';
 import {Pass} from './raster.mjs';
+import {affine, covered, level, moved4, pressed, seen4, sorted, STILL, turned, visible} from './space.mjs';
 import {layout as shape} from './text.mjs';
 import {len, num, outlineOf, part, split} from './values.mjs';
 
@@ -44,6 +45,19 @@ const inner = (r, [t, e, o, l]) => [[r[0][0] - l, r[0][1] - t], [r[1][0] - e, r[
 const outward = (r, by) => r.map(([x, y]) => [x > 0 ? Math.max(0, x + by) : 0, y > 0 ? Math.max(0, y + by) : 0]);
 const path = (b, r) => roundPath(b.x, b.y, b.w, b.h, r), clips = (css) => (css.overflowX && css.overflowX !== 'visible') || (css.overflowY && css.overflowY !== 'visible');
 
+const FAR = [-1e5, -1e5, 1e5, 1e5];
+/** The element around a box. */
+const parent = (b) => {
+  let k = b.up;
+  while (k && !k.n) k = k.up;
+  return k;
+};
+/** True for a box whose children stand in space with it, not in its plane. What draws it as one picture makes it flat. */
+const solid = (b) => {
+  const {css} = b;
+  return css.transformStyle === 'preserve-3d' && b.kind !== 'picture' && !clips(css) && !(css.opacity !== undefined && part(css.opacity) < 1) && css.isolation !== 'isolate' && !['filter', 'backdropFilter', 'mixBlendMode', 'clipPath', 'mask', 'maskImage', 'WebkitMask', 'WebkitMaskImage'].some((k) => set(css[k]));
+};
+
 export class Boxes {
   /** A box, or the lines of a run of text. */
   child(b, st) {
@@ -79,11 +93,9 @@ export class Boxes {
     if (css.overflowY === 'visible' && css.overflowX === 'clip') Object.assign(q, {y: q.y - far, h: q.h + 2 * far});
     this.clipPath(st.pass, st.m, q, r);
   }
-  /** The matrix of a box that is moved, turned or scaled. `exact`: as it is laid out, not as it is drawn on whole pixels. */
-  moved(b, m, exact = false) {
-    const {css} = b, t = [];
-    if (set(css.perspective)) this.deep.eye = true;
-    if (css.transformStyle === 'preserve-3d') this.deep.stage = true;
+  /** All that moves, turns or scales a box, as one list of transforms. */
+  turns({css}) {
+    const t = [];
     if (set(css.translate)) {
       const a = split(css.translate);
       t.push(`translate${a.length > 2 ? '3d' : ''}(${a.join(',')})`);
@@ -97,19 +109,145 @@ export class Boxes {
       t.push(`scale${a.length > 2 ? '3d' : ''}(${a.join(',')})`);
     }
     if (set(css.transform)) t.push(css.transform);
-    if (!t.length) return m;
-    const now = this.about(m, t.join(' '), css.transformOrigin || '50% 50%', {x: b.X, y: b.Y, w: b.w, h: b.h});
-    if (now.back && css.backfaceVisibility === 'hidden') return [0, 0, 0, 0, 0, 0];
+    return t.join(' ');
+  }
+  /** The matrix of a box that is moved, turned or scaled in its plane. `exact`: as it is laid out, not as it is drawn on whole pixels. */
+  moved(b, m, exact = false) {
+    const t = this.turns(b);
+    if (!t) return m;
+    const now = this.about(m, t, b.css.transformOrigin || '50% 50%', {x: b.X, y: b.Y, w: b.w, h: b.h});
     if (exact || [0, 1, 2, 3].every((i) => Math.abs(now[i] - m[i]) < 1e-9)) return now;
     // what is turned or grown, not only moved, starts on a whole pixel
-    const {x, y} = this.snap(b), on = this.about(mul(m, [1, 0, 0, 1, x - b.X, y - b.Y]), t.join(' '), css.transformOrigin || '50% 50%', {x: b.X, y: b.Y, w: b.w, h: b.h});
-    on.off = [x + this.off[0] - b.X, y + this.off[1] - b.Y];
+    const {x, y, off} = this.start(b), on = this.about(mul(m, [1, 0, 0, 1, x, y]), t, b.css.transformOrigin || '50% 50%', {x: b.X, y: b.Y, w: b.w, h: b.h});
+    on.off = off;
     return on;
+  }
+  /** From where a box is laid out to the whole pixel that it is drawn from. */
+  start(b) {
+    const {x, y} = this.snap(b);
+    return {x: x - b.X, y: y - b.Y, off: [x + this.off[0] - b.X, y + this.off[1] - b.Y]};
+  }
+  /** Where a box stands in space: {M: its matrix, off}, or null when its own transforms leave it in the plane of its parent. */
+  pose(b, exact = false) {
+    const t = this.turns(b), q = t && this.about(ID, t, b.css.transformOrigin || '50% 50%', {x: b.X, y: b.Y, w: b.w, h: b.h});
+    if (!q?.deep) return null;
+    const up = parent(b), eye = up && set(up.css.perspective) ? num(up.css.perspective) : null, {x, y, off} = exact ? {x: 0, y: 0} : this.start(b);
+    let M = x || y ? mul4(moved4(x, y), q.deep) : q.deep;
+    if (eye !== null) M = mul4(this.eye(up, eye), M);
+    return {M, off};
+  }
+  /** What the perspective of a box does to the boxes in it. */
+  eye(b, d = num(b.css.perspective)) {
+    const [x, y] = position(b.css.perspectiveOrigin || '50% 50%', b.w, b.h);
+    return seen4(d, b.X + x, b.Y + y);
+  }
+  /** Where a box stands on the page, in space, as it is laid out. */
+  stand(b) {
+    const list = [];
+    let M = STILL, up = null;
+    for (let k = b; k; k = k.up) if (k.n) list.unshift(k);
+    for (const k of list) {
+      const q = this.pose(k, true);
+      if (up && !solid(up)) M = pressed(M);
+      if (q) M = mul4(M, q.M);
+      else {
+        if (up && set(up.css.perspective) && solid(k)) M = mul4(M, this.eye(up));
+        M = mul4(M, lift(this.moved(k, ID, true)));
+      }
+      up = k;
+    }
+    return M;
+  }
+  /** The planes of a box and of what stands in the same space: {b, M, off, box: how far it reaches, parts: what draws it} from the first to the
+   *  last. `M`: where the parent of the box stands. */
+  planes(b, M, list = []) {
+    const q = this.pose(b), up = parent(b), outer = this.ids, full = solid(b), before = this.off;
+    if (q) M = mul4(M, q.M);
+    else {
+      if (up && full && set(up.css.perspective)) M = mul4(M, this.eye(up));
+      const m = this.moved(b, ID);
+      M = mul4(M, lift(m));
+      if (m.off) this.off = m.off;
+    }
+    if (q?.off) this.off = q.off;
+    const {off} = this, plane = {b, M, off, full, hidden: b.css.backfaceVisibility === 'hidden' && turned(M)};
+    if (!full) list.push({...plane, box: this.beyond(b, true), parts: null});
+    else {
+      const ids = this.scopes.get(b.n) || outer;
+      let run = null;
+      this.ids = ids;
+      const put = (draw, box) => {
+        if (!run) list.push((run = {...plane, ids, box: [...box], parts: []}));
+        run.parts.push(draw);
+        grow(run.box, box[0], box[1]);
+        grow(run.box, box[2], box[3]);
+      };
+      if (!/hidden|collapse/.test(b.s.visibility || '')) put((st) => (this.skin(b, st, this.snap(b), this.corners(b.css, this.snap(b))), b.n.t === 'li' && this.bullet(b, st)), this.outside(b));
+      const kid = (k, draw) => {
+        if (k.kind === 'text' || !k.n || parent(k) !== b || !(solid(k) || k.css.backfaceVisibility === 'hidden' || this.pose(k))) return put(draw, k.kind === 'text' ? this.reach(k) : this.beyond(k));
+        this.planes(k, M, list);
+        run = null;
+      };
+      for (const e of b.under || []) kid(e.b, (st) => this.apart(e, st));
+      for (const k of b.order || b.kids) if (!k.mark && !k.apartly) kid(k, (st) => this.child(k, st));
+      for (const e of b.over || []) kid(e.b, (st) => this.apart(e, st));
+      this.ids = outer;
+    }
+    this.off = before;
+    return list;
+  }
+  /** Draws a box that leaves the plane of its parent, with all that stands in the same space. False when it is a box like any other. */
+  spatial(b, st) {
+    const full = solid(b);
+    if (!full && !this.pose(b)) return false;
+    const all = this.planes(b, lift(st.m));
+    if (full && all.every((p) => !p.hidden && level(p.M))) return false;
+    const view = this.view(st.pass), seen = all.filter((p) => !p.hidden && (p.points = visible(p.M, p.box, view)).length > 2), {off, ids} = this, {pass} = st, before = pass.clip;
+    for (const {plane: p, cuts} of seen.length > 1 ? sorted(seen) : seen.map((plane) => ({plane, cuts: []}))) {
+      if (cuts.length && !this.slit(pass, p, cuts)) continue;
+      const m = affine(p.M), draw = (q, whole) => {
+        this.off = p.off;
+        this.ids = p.ids || ids;
+        const s = {...st, ...q, rest: undefined, lay: undefined};
+        if (p.parts) for (const part of p.parts) part({...s, s: p.b.s, box: {x: p.b.X, y: p.b.Y, w: p.b.w, h: p.b.h}});
+        else this.node(p.b.n, {...s, lay: p.b, svg: false, held: p.b, whole});
+        this.off = off;
+        this.ids = ids;
+      };
+      if (m) {
+        if (Math.abs(m[0] * m[3] - m[1] * m[2]) > 1e-12) draw({m});
+      } else this.tilted(p, st, view, draw);
+      pass.clip = before;
+    }
+    return true;
+  }
+  /** Leaves only the piece of a plane that lies on this side of what goes through it. */
+  slit(pass, {points}, cuts) {
+    const x = points.map((q) => q.x), y = points.map((q) => q.y), [x0, y0, x1, y1] = [Math.min(...x) - 2, Math.min(...y) - 2, Math.max(...x) + 2, Math.max(...y) + 2], p = this.a.clear();
+    let list = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    for (const [a, b, c] of cuts) {
+      list = list.flatMap((q, i) => {
+        const r = list[(i + 1) % list.length], u = a * q[0] + b * q[1] + c, v = a * r[0] + b * r[1] + c, k = u / (u - v);
+        return [...(u >= 0 ? [q] : []), ...(u * v < 0 ? [[q[0] + (r[0] - q[0]) * k, q[1] + (r[1] - q[1]) * k]] : [])];
+      });
+    }
+    if (list.length < 3) return false;
+    for (const [u, v] of list) p.add(u, v);
+    p.end(true);
+    pass.clip = pass.addClip(pass.cover(p));
+    return true;
+  }
+  /** How far a box reaches with its shadows and its outline. */
+  outside(b) {
+    const {css} = b, o = [b.X, b.Y, b.X + b.w, b.Y + b.h], more = (by) => (grow(o, b.X - by, b.Y - by), grow(o, b.X + b.w + by, b.Y + b.h + by));
+    if (set(css.boxShadow)) for (const v of split(css.boxShadow, ',')) more(split(v).filter((q) => /^[-+.\d]/.test(q)).reduce((n, q) => n + 1.5 * Math.abs(num(q)), 0));
+    if (outlineOf(css).s !== 'none') more(outlineOf(css).w + outlineOf(css).off);
+    return o;
   }
   /** How far a box and all that is in it reach. */
   reach(b) {
     if (b.far) return b.far;
-    const {css} = b, o = [b.X, b.Y, b.X + b.w, b.Y + b.h];
+    const {css} = b, o = b.kind === 'text' ? [b.X, b.Y, b.X + b.w, b.Y + b.h] : this.outside(b);
     const add = (q, by = 0) => (grow(o, q[0] - by, q[1] - by), grow(o, q[2] + by, q[3] + by));
     if (b.kind === 'text') {
       for (const r of b.rows || []) for (const i of r.row) if (i.atom) add(this.beyond(i.atom)); else if (i.w !== undefined) {
@@ -117,8 +255,6 @@ export class Boxes {
         add([i.x, b.Y + r.y, i.x + i.width, b.Y + r.y + r.h], this.layout.size(i.s) * 0.7 + 3 * far(i.s.textShadow) + far(i.s.WebkitTextStroke));
       }
     } else {
-      if (set(css.boxShadow)) for (const v of split(css.boxShadow, ',')) add([b.X, b.Y, b.X + b.w, b.Y + b.h], split(v).filter((q) => /^[-+.\d]/.test(q)).reduce((n, q) => n + 1.5 * Math.abs(num(q)), 0));
-      if (outlineOf(css).s !== 'none') add([b.X, b.Y, b.X + b.w, b.Y + b.h], outlineOf(css).w + outlineOf(css).off);
       if (!clips(css)) for (const k of b.kids) if (!k.mark) add(this.beyond(k));
       if (!clips(css)) for (const k of b.out || []) add(this.beyond(k));
       // boxes that go by one further out are found there; a box cannot know them, so it reaches as far as they do
@@ -127,14 +263,23 @@ export class Boxes {
     }
     return (b.far = o);
   }
-  beyond(b) {
+  /** How far it reaches in its parent, or `own`: before its transforms. */
+  beyond(b, own = false) {
+    if (!own && b.kind !== 'text' && (solid(b) || this.pose(b))) {
+      const o = [Infinity, Infinity, -Infinity, -Infinity];
+      for (const p of this.planes(b, STILL)) {
+        const q = !p.hidden && covered(p.M, p.box, FAR);
+        if (q) grow(o, q[0], q[1]), grow(o, q[2], q[3]);
+      }
+      return o[2] < o[0] ? [b.X, b.Y, b.X, b.Y] : o;
+    }
     let q = this.reach(b);
     if (b.kind === 'text') return q;
     if (set(b.css.filter)) {
       const by = 3 * Math.max(0, ...(String(b.css.filter).match(/[\d.]+(?=px)/g) || []).map(Number));
       q = [q[0] - by, q[1] - by, q[2] + by, q[3] + by];
     }
-    return mapBox(this.moved(b, ID), q);
+    return own ? q : mapBox(this.moved(b, ID), q);
   }
 
   paintBox(b, st) {
@@ -290,7 +435,7 @@ export class Boxes {
       this.picture(url[1], tile, 'none', st);
     } else {
       // one tile is drawn on its own and then repeated
-      const f = scaleOf(st.m), W = Math.min(4096, Math.max(1, Math.round(w * f))), H = Math.min(4096, Math.max(1, Math.round(h * f))), sub = new Pass(W, H, 0, 0, this.segs), off = this.alloc(W, H);
+      const W = Math.min(4096, Math.max(1, Math.round(w * Math.hypot(st.m[0], st.m[1])))), H = Math.min(4096, Math.max(1, Math.round(h * Math.hypot(st.m[2], st.m[3])))), sub = new Pass(W, H, 0, 0, this.segs), off = this.alloc(W, H);
       const fit = [W / w, 0, 0, H / h, (-tile.x * W) / w, (-tile.y * H) / h], inside = {...st, pass: sub, m: fit, alpha: 1};
       if (own) this.picture(url[1], {...tile}, 'none', inside);
       else {

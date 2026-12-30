@@ -29,9 +29,9 @@ const auto = (v) => v === undefined || v === 'auto' || v === 'normal', absolute 
 const clips = (css) => (css.overflowX && css.overflowX !== 'visible') || (css.overflowY && css.overflowY !== 'visible');
 const set = (v) => v !== undefined && v !== 'none' && v !== 'normal' && v !== 'auto';
 /** True for a box that keeps the order of what is inside it to itself. */
-const context = (css, item) => css.isolation === 'isolate' || (css.opacity !== undefined && Number(css.opacity) < 1) || ['transform', 'translate', 'rotate', 'scale', 'filter', 'backdropFilter', 'mixBlendMode', 'clipPath', 'mask', 'perspective'].some((k) => set(css[k]))
+const context = (css, item) => css.isolation === 'isolate' || (css.opacity !== undefined && Number(css.opacity) < 1) || ['transform', 'translate', 'rotate', 'scale', 'filter', 'backdropFilter', 'mixBlendMode', 'clipPath', 'mask', 'perspective'].some((k) => set(css[k])) || css.transformStyle === 'preserve-3d'
   || (css.zIndex !== undefined && css.zIndex !== 'auto' && ((css.position && css.position !== 'static') || item)) || css.position === 'fixed' || css.position === 'sticky';
-const holds = (css) => (css.position && css.position !== 'static') || ['transform', 'translate', 'rotate', 'scale', 'filter', 'perspective', 'backdropFilter'].some((k) => set(css[k]));
+const holds = (css) => (css.position && css.position !== 'static') || ['transform', 'translate', 'rotate', 'scale', 'filter', 'perspective', 'backdropFilter'].some((k) => set(css[k])) || css.transformStyle === 'preserve-3d';
 const sum = (a) => a.reduce((x, y) => x + y, 0);
 
 /** Layout of one tree. `f` is the Frame: it knows inherited styles, pictures and warnings. */

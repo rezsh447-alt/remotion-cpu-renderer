@@ -126,17 +126,17 @@ function scene(native) {
   }};
 }
 /** {first, each, data}: milliseconds for the first picture and for each later one, and the last picture. */
-function measure(native) {
+export function measure(native, count = 24) {
   const t = performance.now(), s = scene(native), times = [];
   try {
     let data = s.draw(0);
     const first = performance.now() - t;
     // every one of them draws the same pictures, for about four seconds at most
-    for (let i = 1; i <= 24 && !s.lacks.length; i++) {
+    for (let i = 1; i <= count && !s.lacks.length; i++) {
       const u = performance.now();
-      data = s.draw(i < 24 ? i : 24);
+      data = s.draw(i);
       times.push(performance.now() - u);
-      if (performance.now() - t - first > 4000 && i < 23) i = 23;
+      if (performance.now() - t - first > 4000 && i < count - 1) i = count - 1;
     }
     if (s.lacks.length) return {why: s.lacks[0]};
     return {first, each: times.sort((a, b) => a - b)[times.length >> 1], data};

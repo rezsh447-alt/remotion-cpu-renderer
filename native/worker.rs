@@ -252,6 +252,18 @@ fn bilinear(pool: Mem, off: usize, w: i32, h: i32, u: f32, v: f32, beyond: i32) 
     add(mul(add(mul(t(0, 0), 1. - a), mul(t(1, 0), a)), 1. - b), mul(add(mul(t(0, 1), 1. - a), mul(t(1, 1), a)), b))
 }
 
+/// The same with nothing beyond the edges, for many pixels.
+#[inline(always)]
+fn smooth(pool: Mem, off: usize, w: i32, h: i32, u: f32, v: f32) -> P4 {
+    let (p, q) = (u - 0.5, v - 0.5);
+    let (fu, fv) = (p.floor(), q.floor());
+    let (a, b, x, y) = (p - fu, q - fv, fu as i32, fv as i32);
+    if x < 0 || y < 0 || x + 1 >= w || y + 1 >= h { return if x < -1 || y < -1 || x >= w || y >= h { [0.; 4] } else { bilinear(pool, off, w, h, u, v, 0) }; }
+    let i = off + (y * w + x) as usize;
+    let (c, d, e, f) = (pool.get(i), pool.get(i + 1), pool.get(i + w as usize), pool.get(i + w as usize + 1));
+    std::array::from_fn(|k| { let (m, n) = (c[k] + (d[k] - c[k]) * a, e[k] + (f[k] - e[k]) * a); m + (n - m) * b })
+}
+
 /// Paints: 0 a colour, 1 a linear gradient, 2 a radial one, 3 a picture, 4 a gradient round a point .
 fn paint_at(kind: i32, p: &[f32; 16], x: f32, y: f32, luts: Bytes, pool: Mem) -> P4 {
     if kind == 3 {
@@ -769,6 +781,42 @@ impl Renderer {
             "offset" => {
                 let (src, dx, dy) = (u(0), f(2), f(3));
                 self.each(pool, u(1), w, h, &|x, y| bilinear(pool, src, iw, ih, x as f32 + 0.5 - dx, y as f32 + 0.5 - dy, 0));
+            }
+            // [w, h, from, to, its w, its h, nine numbers from a pixel to a place in it]
+            "tilt" => {
+                let (src, dst, sw, sh, k) = (u(0), u(1), u(2) as i32, u(3) as i32, std::array::from_fn::<f64, 9, _>(|i| a[4 + i].num()));
+                self.crew.run(h.div_ceil(4), &|n| for y in n * 4..(n * 4 + 4).min(h) {
+                    let row = pool.row_mut(dst + y * w, w);
+                    row.fill(0.);
+                    // the pixels of this row that look into the picture, or just past its edge
+                    let at: [f64; 3] = std::array::from_fn(|i| k[3 * i + 1] * (y as f64 + 0.5) + k[3 * i + 2]);
+                    let (mut from, mut to, past) = (0f64, w as f64, 16.);
+                    let r = [k[6], at[2]];
+                    for [p, q] in [r, [k[0] + past * r[0], at[0] + past * r[1]], [k[3] + past * r[0], at[1] + past * r[1]], [(sw as f64 + past) * r[0] - k[0], (sw as f64 + past) * r[1] - at[0]], [(sh as f64 + past) * r[0] - k[3], (sh as f64 + past) * r[1] - at[1]]] {
+                        if p > 0. { from = from.max(-q / p); } else if p < 0. { to = to.min(-q / p); } else if q <= 0. { to = 0.; }
+                    }
+                    for x in (from - 0.5).max(0.) as usize..((to + 1.).max(0.) as usize).min(w) {
+                        let v = x as f64 + 0.5;
+                        let r = k[6] * v + at[2];
+                        if r <= 0. { continue; }
+                        let i = 1. / r;
+                        let (s, t) = ((k[0] * v + at[0]) * i, (k[3] * v + at[1]) * i);
+                        // how far it goes on there from this pixel to the next one, across and down
+                        let [ax, ay] = [0, 1].map(|j| [((k[j] - s * k[6 + j]) * i) as f32, ((k[3 + j] - t * k[6 + j]) * i) as f32]);
+                        let (s, t) = (s as f32, t as f32);
+                        let many = |v: [f32; 2]| ((v[0] * v[0] + v[1] * v[1]).sqrt() - 0.25).ceil().clamp(1., 16.);
+                        let (nx, ny) = (many(ax), many(ay));
+                        let mut c = [0f32; 4];
+                        if nx * ny == 1. { c = smooth(pool, src, sw, sh, s, t); } else {
+                            for j in 0..ny as i32 { for i in 0..nx as i32 {
+                                let (p, q) = ((i as f32 + 0.5) / nx - 0.5, (j as f32 + 0.5) / ny - 0.5);
+                                c = add(c, smooth(pool, src, sw, sh, s + ax[0] * p + ay[0] * q, t + ax[1] * p + ay[1] * q));
+                            } }
+                            c = mul(c, 1. / (nx * ny));
+                        }
+                        row[4 * x..4 * x + 4].copy_from_slice(&c);
+                    }
+                });
             }
             "flood" => { let c = [f(1), f(2), f(3), f(4)]; self.each(pool, u(0), w, h, &|_, _| c); }
             "displace" => {

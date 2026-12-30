@@ -9,10 +9,11 @@ import {sheetOf} from './css.mjs';
 import {ruled} from './decor.mjs';
 import {parseSvg} from './markup.mjs';
 import {fileOf, frameAt, media, seekTo} from './media.mjs';
-import {dashed, ellipsePath, flatten, ID, inv, mul, parsePath, parseTransform, pointsPath, Poly, polyLength, rectPath, roundPath, scaleOf, stroke} from './geom.mjs';
+import {dashed, ellipsePath, flatten, ID, inv, mul, mul4, parsePath, parseTransform, pointsPath, Poly, polyLength, rectPath, roundPath, scaleOf, stroke} from './geom.mjs';
 import {Boxes, grow, inked, mapBox, position, veiled} from './html.mjs';
 import {Layout} from './layout.mjs';
 import {Grow, Pass, TH, tidy, TW} from './raster.mjs';
+import {back3, growth, moved4} from './space.mjs';
 import {Waiting} from './remote.mjs';
 import {shapeOf} from './shapes.mjs';
 import {gathered, grounded} from './sheets.mjs';
@@ -254,8 +255,6 @@ export class Frame extends Boxes {
     this.waits = [];
     /** How far what is drawn now lies from the whole pixels that a browser counts from: in a box that is turned or grown they begin at its corner. */
     this.off = [0, 0];
-    /** What the transforms of this frame do in space. */
-    this.deep = {};
     this.a = new Poly();
     this.b = new Poly();
     this.d = new Poly();
@@ -380,8 +379,6 @@ export class Frame extends Boxes {
     if (background) this.rect(st, 0, 0, this.width, this.height, background);
     this.inside(top, st);
     this.close(pass, main);
-    const {eye, stage, out, back, far} = this.deep;
-    if (far || (eye && out) || (stage && (out || back))) this.warn('a transform with depth (perspective or preserve-3d) is drawn flat');
     const {bytes, segs} = this, luts = (bytes.n + 15) & ~15, edges = luts + 4096 * Math.max(1, this.luts.size), blob = room(edges + 2 * segs.n);
     blob.set(bytes.view());
     for (const {index, data} of this.luts.values()) new Float32Array(blob.buffer, blob.byteOffset + luts + 4096 * index, 1024).set(data);
@@ -476,9 +473,11 @@ export class Frame extends Boxes {
     if (alpha <= 0) return;
     const s = b ? b.s : this.style(p, st.s);
     let m = st.m, box = st.box;
+    const held = b && st.held === b;
     if (b) {
+      if (!held && this.spatial(b, st)) return;
       box = {x: b.X, y: b.Y, w: b.w, h: b.h};
-      m = this.moved(b, m);
+      if (!held) m = this.moved(b, m);
     } else {
       const t = get(p, 'transform');
       if (t) m = get(p, 'transformOrigin') ? this.about(m, t, get(p, 'transformOrigin'), {x: 0, y: 0, w: this.width, h: this.height}, n, st) : mul(m, parseTransform(t));
@@ -489,7 +488,7 @@ export class Frame extends Boxes {
     // a word that grows in its line keeps standing on whole pixels, as the line does
     const rest = m === st.m ? st.rest : b && /^inline/.test(b.css.display || '') ? st.rest ?? this.upright(st.m) : undefined;
     const next = {...st, m, box, s, rest}, pass = st.pass, veil = b && veiled(b.css);
-    const clipBefore = pass.clip, clip = get(p, 'clipPath'), filter = get(p, 'filter'), mask = refOf(get(p, 'mask')), mode = get(p, 'mixBlendMode'), blend = BLEND[mode] || 0;
+    const clipBefore = pass.clip, clip = get(p, 'clipPath'), filter = get(p, 'filter'), mask = refOf(get(p, 'mask')), mode = held && st.whole ? undefined : get(p, 'mixBlendMode'), blend = BLEND[mode] || 0;
     if (mode && BLEND[mode] === undefined) this.warn(`mixBlendMode ${mode} is not drawn`);
     if (clip && clip !== 'none') this.clip(clip, n, next);
     const filtered = filter && filter !== 'none';
@@ -519,19 +518,15 @@ export class Frame extends Boxes {
   }
 
   about(m, t, origin, box, n, st) {
-    const [ox, oy = '50%'] = split(String(origin).replace(/left|top/g, '0%').replace(/right|bottom/g, '100%').replace(/center/g, '50%'), ' ');
+    const [ox, oy = '50%', oz = 0] = split(String(origin).replace(/left|top/g, '0%').replace(/right|bottom/g, '100%').replace(/center/g, '50%'), ' ');
     if (n && get(n.p, 'transformBox') === 'fill-box') {
       const b = this.bounds(n, ID, st.s) || [0, 0, 0, 0];
       box = {x: b[0], y: b[1], w: b[2] - b[0], h: b[3] - b[1]};
     }
     const x = box.x + num(ox, box.w), y = box.y + num(oy, box.h);
-    const css = String(t).replace(/translate(X|Y|3d)?\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/g, (_, a, v) => `translate${a || ''}(${split(v, ',').map((q, i) => num(q, i > 1 ? 0 : a === 'Y' || i ? box.h : box.w)).join(',')})`), q = parseTransform(css);
-    if (q.deep) {
-      for (const k in q.deep) this.deep[k] ||= q.deep[k];
-      if (num(split(String(origin))[2])) this.deep.far = true;
-    }
-    const now = mul(mul(mul(m, [1, 0, 0, 1, x, y]), q), [1, 0, 0, 1, -x, -y]);
-    now.back = q.deep?.back;
+    const css = String(t).replace(/translate(X|Y|Z|3d)?\(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\)/g, (_, a, v) => `translate${a || ''}(${split(v, ',').map((q, i) => num(q, i > 1 || a === 'Z' ? 0 : a === 'Y' || i ? box.h : box.w)).join(',')})`), q = parseTransform(css);
+    const now = mul(mul(mul(m, [1, 0, 0, 1, x, y]), q), [1, 0, 0, 1, -x, -y]), z = num(oz);
+    if (q.deep) now.deep = mul4(mul4(moved4(x, y, z), q.deep), moved4(-x, -y, -z));
     return now;
   }
 
@@ -881,6 +876,44 @@ export class Frame extends Boxes {
     for (const [x, y] of [[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]]) p.add((a * x + c * y) * e + u, (b * x + d * y) * e + v);
     p.end(true);
     pass.fill(pass.cover(p), index, false);
+  }
+
+  /** Draws a plane that is seen in perspective: first on its own, then each pixel of the screen looks up what lies there. */
+  tilted(p, st, view, draw) {
+    const {pass} = st, {points, M} = p, B = back3(M), u = points.map((q) => q.u), v = points.map((q) => q.v), x = points.map((q) => q.x), y = points.map((q) => q.y);
+    if (!B) return;
+    const [u0, v0, u1, v1] = [Math.min(...u), Math.min(...v), Math.max(...u), Math.max(...v)], [gx, gy] = growth(M, points), top = 4 * this.scale;
+    // as large as it is seen where it is nearest, within reason
+    let kx = Math.min(Math.max(gx, gy / 4), top, 8192 / (u1 - u0)), ky = Math.min(Math.max(gy, gx / 4), top, 8192 / (v1 - v0));
+    const less = Math.min(1, Math.sqrt((3 * this.w * this.h) / ((u1 - u0) * (v1 - v0) * kx * ky)));
+    kx *= less;
+    ky *= less;
+    const X0 = Math.floor(u0 * kx) - 1, Y0 = Math.floor(v0 * ky) - 1, W = Math.ceil(u1 * kx) + 1 - X0, H = Math.ceil(v1 * ky) + 1 - Y0;
+    const x0 = Math.max(view[0], Math.floor(Math.min(...x)) - 1), y0 = Math.max(view[1], Math.floor(Math.min(...y)) - 1), w = Math.min(view[2], Math.ceil(Math.max(...x)) + 1) - x0, h = Math.min(view[3], Math.ceil(Math.max(...y)) + 1) - y0;
+    if (!(W > 0 && H > 0 && w > 0 && h > 0)) return;
+    if (!p.seen) {
+      const outer = this.log;
+      this.log = [];
+      const sub = new Pass(W, H, X0, Y0, this.segs), src = this.alloc(W, H);
+      draw({pass: sub, m: [kx, 0, 0, ky, 0, 0], alpha: 1}, true);
+      this.close(sub, src);
+      for (const o of this.log.slice()) if (o !== src) this.give(o);
+      const off = this.alloc(w, h);
+      // from the pixels of the screen to those of the picture
+      const [a, b, c, d, e, f, g, i, j] = B, k = [kx * a - X0 * g, kx * b - X0 * i, kx * c - X0 * j, ky * d - Y0 * g, ky * e - Y0 * i, ky * f - Y0 * j, g, i, j];
+      for (const o of [2, 5, 8]) k[o] += k[o - 2] * x0 + k[o - 1] * y0;
+      this.steps.push(['tilt', w, h, src, off, W, H, ...k]);
+      this.give(src);
+      outer.push(...this.log);
+      this.log = outer;
+      p.seen = this.image(pass, off, w, h, [1, 0, 0, 1, pass.ox - x0, pass.oy - y0], st.alpha);
+    }
+    const blend = p.parts ? 0 : BLEND[p.b.css.mixBlendMode] || 0, r = this.a.clear();
+    if (blend) pass.begin();
+    for (const [s, t] of [[x0, y0], [x0 + w, y0], [x0 + w, y0 + h], [x0, y0 + h]]) r.add(s, t);
+    r.end(true);
+    pass.fill(pass.cover(r), p.seen, false);
+    if (blend) pass.end(1, blend);
   }
 
   space(t, linear, w, h) {
