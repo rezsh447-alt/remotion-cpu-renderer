@@ -4,6 +4,7 @@
 //   remotion-cpu-renderer render [entry] [composition] [output]   a film, a GIF, a sound file, or pictures in a row
 //   remotion-cpu-renderer still [entry] [composition] [output]    one frame: .png .jpg .webp .pdf
 //   remotion-cpu-renderer compositions [entry]                    what there is, with sizes and lengths
+//   remotion-cpu-renderer gpu [entry] [composition]               tries the graphics card of this computer against the processor
 //
 // The ending of the output chooses the kind of file: .mp4 .mov .mkv .webm .ts .hevc .mxf .gif .mp3 .wav .aac .m4a ...
 //   --codec=h264|h265|vp8|vp9|av1|prores|h264-mkv|h264-ts|gif|mp3|aac|wav        --audio-codec=aac|mp3|opus|pcm-16
@@ -17,6 +18,7 @@
 // Of this renderer alone:
 //   --entry=<file>           the file that calls registerRoot(), if it is not the first word
 //   --sound=<file>           is heard instead of the film's own sound
+//   --gpu=auto|on|off        who draws 3D scenes: the graphics card when there is one that does it well (auto), only it, or the processor
 //   --browser-help=never     what cannot be drawn here is normally drawn by the Remotion of your project, if it has a browser;
 //                            never: it is left out and reported;  always: Remotion draws everything
 // Settings in remotion.config.ts are followed; a flag goes before them.
@@ -25,6 +27,7 @@ import path from 'node:path';
 import {createInterface} from 'node:readline/promises';
 import {fileURLToPath} from 'node:url';
 import {threads} from '../core/api.mjs';
+import {PROCESSOR, verdict, wanting} from '../core/card.mjs';
 import {describe, film, sequence, still} from '../core/film.mjs';
 import {envOf, framesFrom, options, parse} from '../core/options.mjs';
 import {Studio} from '../core/render.mjs';
@@ -35,7 +38,7 @@ const usage = (why) => {
   process.exit(why ? 1 : 0);
 };
 const clock = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`, near = (f) => path.relative(process.cwd(), f).replace(/^(\.\.[\\/]){2,}.*/, f);
-const NAMES = {render: 'render', film: 'render', still: 'still', compositions: 'compositions', list: 'compositions'};
+const NAMES = {render: 'render', film: 'render', still: 'still', compositions: 'compositions', list: 'compositions', gpu: 'gpu'};
 const lengthOf = (c) => (c.durationInFrames === 1 ? 'Still' : `${c.durationInFrames} (${(c.durationInFrames / c.fps).toFixed(2)} sec)`);
 
 let studio, failed = 0, stopped = false;
@@ -72,7 +75,23 @@ try {
     if (!id) throw new Error(`There is no composition ${pick}`);
     return id;
   };
-  if (what === 'compositions') {
+  if (what === 'gpu') {
+    const {selftest} = await import('../core/selftest.mjs'), dir = path.resolve('out', 'gpu'), id = words[0];
+    let film_;
+    if (id) {
+      const c = await describe(id, o, say), n = Math.min(60, c.durationInFrames), first = Math.floor((c.durationInFrames - n) / 2);
+      studio = new Studio({say});
+      film_ = async (gpu) => {
+        // a few frames first, so that the shaders are there for both
+        const run = (a, b) => film(studio, id, path.join(dir, `film-${gpu}.mp4`), {...o, gpu, muted: true, codec: 'h264', overwrite: true, browserHelp: 'never', frameRange: [a, b], piece: 0});
+        await run(first, first + Math.min(7, n - 1));
+        const t = performance.now(), r = await run(first, first + n - 1);
+        for (const w of r.warnings) say(`! ${w}`);
+        return {fps: (1000 * n) / (performance.now() - t)};
+      };
+    }
+    await selftest((t) => console.log(t), {dir, film: film_});
+  } else if (what === 'compositions') {
     const all = await describe(undefined, o, say);
     if (o.quiet) console.log(all.map((c) => c.id).join(' '));
     else {
@@ -103,6 +122,10 @@ try {
       if (silent) return;
       const all = r.frames?.length ?? r.frames ?? 1;
       if (r.helped) console.log(`Drawn by Remotion: ${r.helped.frames === all ? 'everything' : `${r.helped.frames} of ${all} frames`}`);
+      if (r.by?.length) {
+        console.log(`3D scenes: drawn by ${r.by.join(' and ')}`);
+        if (!verdict() && o.gpu === undefined && !r.by.some((n) => n !== PROCESSOR) && wanting() && process.platform !== 'linux') console.log('(remotion-cpu-renderer gpu  finds out whether the graphics card of this computer would be faster)');
+      }
       console.log(`${text}; made in ${clock((performance.now() - began) / 1000)}`);
     };
     if (what === 'still') {

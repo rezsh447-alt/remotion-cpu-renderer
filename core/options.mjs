@@ -21,6 +21,8 @@ const FLAGS = {
   // these only matter to the browser that Remotion opens
   'browser-executable': ['browserExecutable', 's', 'setBrowserExecutable'], 'chrome-mode': ['chromeMode', 's', 'setChromeMode'], timeout: ['timeoutInMilliseconds', 'n', 'setDelayRenderTimeoutInMilliseconds'], gl: ['gl', 's', 'setChromiumOpenGlRenderer'], 'user-agent': ['userAgent', 's', 'setChromiumUserAgent'],
   'disable-web-security': ['disableWebSecurity', 'b', 'setChromiumDisableWebSecurity'], 'ignore-certificate-errors': ['ignoreCertificateErrors', 'b', 'setChromiumIgnoreCertificateErrors'], 'dark-mode': ['darkMode', 'b', 'setChromiumDarkMode'], 'browser-help': ['browserHelp', 's'],
+  // who draws 3D scenes (see card.mjs)
+  gpu: ['gpu', 's'],
 };
 /** What Remotion's command line knows as well and what changes nothing here. */
 const IDLE = {b: ['disallow-parallel-encoding', 'disable-shared-memory-capture', 'bundle-cache', 'disable-headless', 'enable-multiprocess-on-linux', 'repro', 'rspack', 'disable-ask-ai', 'disable-keyboard-shortcuts', 'is-production', 'for-seamless-aac-concatenation'],

@@ -2931,7 +2931,7 @@ unsafe fn act(env: V, which: usize, args: &[V; 12]) -> Result<V, String> {
             "lib" => give(lib(text(args[0]), list(args[1]).into_iter().map(text).collect(), text(args[2])) as f64),
             // the name of the graphics card, if one can be used
             "card" => {
-                let s = card::find(&list(args[0]).into_iter().map(text).collect::<Vec<_>>())?;
+                let s = card::find(&list(args[0]).into_iter().map(text).collect::<Vec<_>>(), &text(args[1]))?;
                 let mut v = std::ptr::null_mut();
                 (n.create_string_utf8)(env, s.as_ptr() as *const c_char, s.len(), &mut v);
                 v

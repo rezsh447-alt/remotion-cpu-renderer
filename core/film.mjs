@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as browser from './browser.mjs';
+import {way} from './card.mjs';
 import {CACHE, composition, compositions, HOME, ROOT} from './bundle.mjs';
 import {encode, SINK} from './image.mjs';
 import {CODECS, codecOf, ending, endingOf, join, pictures, soundOf} from './output.mjs';
@@ -98,7 +99,7 @@ const source = (o) => {
   Object.assign(process.env, o.envVariables);
   return {entry: o.entry, props: o.inputProps ?? o.props, publicDir: o.publicDir, webpackOverride: o.webpackOverride, resolved: o.resolved};
 };
-const program = async (id, o) => ({...resized(await composition(id, source(o)), o), env: o.envVariables, timeout: o.timeoutInMilliseconds});
+const program = async (id, o) => ({...resized(await composition(id, source(o)), o), env: o.envVariables, timeout: o.timeoutInMilliseconds, gpu: way(o.gpu), browser: o.browserExecutable});
 /** Where a file goes that was not given a place: out/<name of the composition>.<ending>. */
 const place = (p, e) => path.join(HOME, 'out', `${p.defaultOutName || p.id}${e ? `.${e}` : ''}`);
 const fresh = (file, o) => {
@@ -332,14 +333,14 @@ export async function still(studio, id, out, {frame = 0, imageFormat, ...o} = {}
     fs.mkdirSync(path.dirname(file), {recursive: true});
     fs.writeFileSync(file, buffer);
   }
-  return {file, buffer, format, frame: at, width: r.width, height: r.height, helped, warnings: [...r.needs.map((t) => `${t} does not run`), ...r.warnings].map((t) => `${t} (frame ${at})`)};
+  return {file, buffer, format, frame: at, width: r.width, height: r.height, helped, by: r.by ? [r.by] : [], warnings: [...r.needs.map((t) => `${t} does not run`), ...r.warnings].map((t) => `${t} (frame ${at})`)};
 }
 /** Frames as numbered pictures in the folder `out`. `frames` is a list, or `frameRange` and `everyNthFrame` as in film(). The names follow
  *  `imageSequencePattern`, usually element-[frame].[ext], with the number as long as that of the last frame. With `out` null they only
  *  go to `each(bytes, frame)`. */
 export async function sequence(studio, id, out, {imageFormat, imageSequencePattern, progress, each, ...o} = {}) {
   o.publicDir ??= path.join(HOME, 'public');
-  const said = new Map(), names = [], jobs = new Set(), sounds = [], odd = [], scale = o.scale ?? 1;
+  const said = new Map(), by = new Set(), names = [], jobs = new Set(), sounds = [], odd = [], scale = o.scale ?? 1;
   let p, why = o.browserHelp === 'always' ? {message: ''} : null, help = null, helped = null;
   try {
     p = why ? resized(await browser.describe(id, o), o) : await program(id, o);
@@ -365,6 +366,7 @@ export async function sequence(studio, id, out, {imageFormat, imageSequencePatte
       // files are written while the next frames are drawn, a few at a time
       await studio.stills(p, frames, {...pictureOptions(format, o), each: async (s) => {
         sounds.push(s.sounds);
+        if (s.by) by.add(s.by);
         if (help && s.needs.length) throw Object.assign(new Error(`${s.needs[0]} does not run here`), {film: true});
         const lacks = [...s.needs.map((t) => `${t} does not run`), ...s.warnings];
         for (const t of lacks) if (!said.has(t)) said.set(t, s.frame);
@@ -387,5 +389,5 @@ export async function sequence(studio, id, out, {imageFormat, imageSequencePatte
     helped = {frames: why ? frames.length : odd.length, why: why ? [reason(why)] : [...said.keys()]};
     said.clear();
   }
-  return {dir, names: names.sort(), format, frames, sounds, width: Math.round(p.width * scale), height: Math.round(p.height * scale), helped, warnings: [...said].map(([t, f]) => `${t} (frame ${f})`)};
+  return {dir, names: names.sort(), format, frames, sounds, width: Math.round(p.width * scale), height: Math.round(p.height * scale), helped, by: [...by], warnings: [...said].map(([t, f]) => `${t} (frame ${f})`)};
 }

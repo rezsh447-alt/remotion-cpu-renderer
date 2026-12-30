@@ -2,6 +2,7 @@
 import {spawn, spawnSync} from 'node:child_process';
 import path from 'node:path';
 import {gl} from '../native/build.mjs';
+import {doors, PROCESSOR, verdict, way} from './card.mjs';
 import {Context, kinds} from './gl.mjs';
 import {frameAt, media, seekTo} from './media.mjs';
 import {lose} from './remote.mjs';
@@ -21,10 +22,56 @@ const aside = (f) => (...a) => {
     lose(Date.now() - t);
   }
 };
+let wanted = 'auto', browser, fault = null, used = null;
+/** Who is to draw from now on: 'auto', 'on' or 'off' (see card.mjs). `exe`: the browser that Remotion was told to use. */
+export function choose(gpu, exe) {
+  if (way(gpu) === wanted && exe === browser) return;
+  [wanted, browser, who, fault] = [way(gpu), exe, null, null];
+}
+/** Why the graphics card has given up in this frame, or null. The processor takes over. */
+export function fallen() {
+  const why = fault;
+  if (why === null) return null;
+  if (wanted === 'on') throw Object.assign(new Error(`The graphics card cannot draw this: ${why} (--gpu=auto or --gpu=off draws it without)`), {film: true});
+  [fault, who] = [null, processor()];
+  return why;
+}
+/** Who has drawn the 3D scenes of this film: a name, or null when there were none. */
+export const drawnBy = () => used;
+/** The graphics card: {name, ...} or {why} when there is none that can be used. */
+export function graphics() {
+  const g = aside(gl)();
+  let name;
+  try {
+    name = g.card(doors(browser), SHADERS);
+  } catch (e) {
+    return {why: e.message};
+  }
+  // whatever goes wrong there is noted: the frame is then drawn by the processor
+  const watch = (f) => aside((...a) => {
+    try {
+      return f(...a);
+    } catch (e) {
+      fault ??= e.message.trim().split('\n')[0];
+      throw e;
+    }
+  });
+  return {name, card: true, open: watch(() => g.open(1)), run: watch(g.run), show: watch(g.show), read: watch(g.read), peek: watch(g.peek), shut: g.shut};
+}
 function drawer() {
   if (who) return who;
+  if (wanted !== 'off') {
+    const card = graphics(), v = verdict();
+    // the self-test has found the processor to be better
+    if (card.name && !(wanted === 'auto' && v?.use === 'off' && v.card === card.name)) return (who = card);
+    if (wanted === 'on') throw Object.assign(new Error(`No graphics card can be used: ${card.why}`), {film: true});
+  }
+  return (who = processor());
+}
+/** The processor. */
+export function processor() {
   const g = aside(gl)();
-  return (who = {name: 'the processor', card: false, open: () => g.open(0), run: aside(g.run), show: aside(g.show), read: aside(g.read), peek: aside(g.peek), shut: g.shut, lib: (rust) => g.shader(rust, SHADERS)});
+  return {name: PROCESSOR, card: false, open: () => g.open(0), run: aside(g.run), show: aside(g.show), read: aside(g.read), peek: aside(g.peek), shut: g.shut, lib: (rust) => g.shader(rust, SHADERS)};
 }
 
 /* ------------------------------------------------------------------------------------------------------------ the contexts */
@@ -34,7 +81,16 @@ const open = new Set(), gone = new FinalizationRegistry(({native, me}) => native
 export const lacking = () => [...new Set([...open].flatMap((r) => [...r.lacks]))];
 /** The context of a canvas. */
 export function webgl(canvas, wish, old) {
-  const native = drawer(), lacks = new Set(), c = new Context(canvas, wish, {native, lack: (what) => void lacks.add(what), pixels: (q) => {
+  const native = drawer();
+  try {
+    return stand(native, canvas, wish, old);
+  } catch (e) {
+    if (!native.card || fallen() === null) throw e;
+    return stand(who, canvas, wish, old);
+  }
+}
+function stand(native, canvas, wish, old) {
+  const lacks = new Set(), c = new Context(canvas, wish, {native, lack: (what) => void lacks.add(what), pixels: (q) => {
     const p = q === null || q === undefined ? null : q.bitmap ? q.bitmap() : q;
     if (p?.data && !p.data.BYTES_PER_ELEMENT) throw new TypeError('This is no picture');
     return p && {data: p.data, w: p.width, h: p.height, flat: p instanceof ImageBitmap};
@@ -44,6 +100,7 @@ export function webgl(canvas, wish, old) {
     native.shut(c.me);
   }};
   c.end = record.end;
+  used = native.name;
   open.add(record);
   gone.register(c, record, c);
   return c;
@@ -51,6 +108,7 @@ export function webgl(canvas, wish, old) {
 /** Another film begins. */
 export const clear = () => {
   for (const r of [...open]) r.end();
+  used = null;
 };
 
 /* ------------------------------------------------------------------------------------------------------- pictures as pixels */

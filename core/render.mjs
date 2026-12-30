@@ -152,14 +152,14 @@ export class Studio {
 
   /** What all frames of a job have in common, for the threads. */
   start(program, {scale = 1, background = '#000'} = {}) {
-    const {file, url, hash, frames, env, timeout, ...film} = program;
+    const {file, url, hash, frames, env, timeout, gpu, browser, ...film} = program;
     try {
       structuredClone(film);
     } catch {
       delete film.props; // functions cannot be sent: every thread makes its own
       delete film.defaultProps;
     }
-    return {url, film, scale, background, env, timeout};
+    return {url, film, scale, background, env, timeout, gpu, browser};
   }
   /** The frames of a list in order. They are evaluated ahead of their use, as many as fit the memory. `pictures`: frame -> file, for frames
    *  that something else has drawn. */
@@ -189,7 +189,7 @@ export class Studio {
         await this.fit();
         const r = await this.answer(this.drawer.send({cmd: 'frame', sink, dither, quality, ...m.head}, m.blob), `frame ${frames[i]}`);
         this.threads.done(m.blob);
-        const still = {frame: frames[i++], width: m.head.w, height: m.head.h, data: r.data, depth: r.head.depth, warnings: m.warnings, needs: m.needs, sounds: m.sounds, ms: m.ms};
+        const still = {frame: frames[i++], width: m.head.w, height: m.head.h, data: r.data, depth: r.head.depth, warnings: m.warnings, needs: m.needs, by: m.by, sounds: m.sounds, ms: m.ms};
         if (each) await each(still);
         else out.push(still);
       }
@@ -229,7 +229,7 @@ export class Studio {
    *  The result has both for all frames. `strict`: ends with an error at a frame that only a browser can draw. */
   video(program, file, {from = 0, to = program.frames, frames = Array.from({length: to - from}, (_, i) => from + i), fps = program.fps, scale = 1, blur = 1, format = pictures('h264', {}), dither = 1, background, pictures: given, strict, progress, cut} = {}) {
     return this.exclusive(async () => {
-      const start = performance.now(), total = frames.length, warnings = new Map(), sounds = new Array(total).fill(null), odd = new Set(), size = {}, ms = [0, 0], slow = [], name = (a, b) => path.resolve(typeof file === 'function' ? file(a, b - 1) : file);
+      const start = performance.now(), total = frames.length, warnings = new Map(), sounds = new Array(total).fill(null), odd = new Set(), size = {}, ms = [0, 0], slow = [], by = new Set(), name = (a, b) => path.resolve(typeof file === 'function' ? file(a, b - 1) : file);
       const pieces = [];
       for (let a = 0; a < total; a += cut || total) pieces.push({a, b: Math.min(total, a + (cut || total)), file: name(a, Math.min(total, a + (cut || total)))});
       fs.mkdirSync(path.dirname(pieces[0].file), {recursive: true});
@@ -256,6 +256,7 @@ export class Studio {
             if (strict && m.needs.length) throw Object.assign(new Error(`Frame ${f}: ${m.needs[0]}`), {film: true});
             for (const t of [...m.needs.map((q) => `${q} does not run`), ...m.warnings]) if (!warnings.has(t)) warnings.set(t, f);
             if (m.warnings.length) odd.add(i);
+            if (m.by) by.add(m.by);
             if (!s) sounds[i] = m.sounds;
             ms[0] += m.ms[0];
             ms[1] += m.ms[1];
@@ -310,7 +311,7 @@ export class Studio {
       const seconds = (performance.now() - start) / 1000, n = Math.max(1, drawn);
       return {files: pieces.map((p) => p.file), frames: total, drawn: drawn / blur, seconds: +seconds.toFixed(3), fps: +(drawn / blur / seconds).toFixed(1), start_seconds: +((first - start) / 1000).toFixed(3), ...size,
         warnings: [...warnings].map(([t, f]) => `${t} (frame ${f})`), sounds, odd: [...odd].sort((a, b) => a - b).map((i) => frames[i]), slowest: slow.sort((q, r) => r.time - q.time).slice(0, 10),
-        cpu_ms: {react: +(ms[0] / n).toFixed(1), geometry: +(ms[1] / n).toFixed(1)}, draw_ms: +((1000 * drawing) / n).toFixed(2), mb_per_frame: +(bytes / n / 2 ** 20).toFixed(2), threads: this.threads.count};
+        cpu_ms: {react: +(ms[0] / n).toFixed(1), geometry: +(ms[1] / n).toFixed(1)}, draw_ms: +((1000 * drawing) / n).toFixed(2), mb_per_frame: +(bytes / n / 2 ** 20).toFixed(2), threads: this.threads.count, by: [...by]};
     });
   }
   async close() {

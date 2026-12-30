@@ -337,6 +337,8 @@ export class Context {
       default:
     }
     if (p >= GL.DRAW_BUFFER0 && p < GL.DRAW_BUFFER0 + 16) return s.draw ? s.draw.list[p - GL.DRAW_BUFFER0] ?? GL.NONE : GL.BACK;
+    if (this.native.card && (p === GL.MAX_TEXTURE_IMAGE_UNITS || p === GL.MAX_VERTEX_TEXTURE_IMAGE_UNITS)) return 16;
+    if (this.native.card && p === GL.MAX_COMBINED_TEXTURE_IMAGE_UNITS) return 32;
     for (const k in LIMITS) if (GL[k] === p) return LIMITS[k];
     return null;
   }

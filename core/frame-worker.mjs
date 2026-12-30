@@ -5,27 +5,30 @@ import {setPage} from './dom.mjs';
 import {asked, forget} from './react.mjs';
 import {forgetRemote, Waiting} from './remote.mjs';
 import {settle} from './settle.mjs';
-import {clear, lacking} from './stage.mjs';
+import {choose, clear, drawnBy, fallen, lacking} from './stage.mjs';
 import {Frame} from './svg.mjs';
 
 const programs = new Map(), none = [];
 let now = null, line = Promise.resolve();
 /** Everything that is the same for all frames of a job. `film` is what describe() gave, or lacks the props when they cannot be sent. */
-async function begin({url, film, scale, background, env, timeout}) {
+async function begin(job) {
+  const {url, film, scale, background, env, timeout, gpu, browser} = job;
   now = null;
   Object.assign(process.env, env);
   forget();
   clear();
+  choose(gpu, browser);
   forgetRemote();
   if (!programs.has(url)) programs.set(url, await import(url));
   const {default: p, CSS_: css = ''} = programs.get(url), run = (make, more) => settle(make, {loaded: p.loaded, ms: timeout, ...more});
   if (p.begin) await p.begin(film.props ? film : {...(await p.describe(run)), ...film}, run);
   const width = film?.width ?? p.width, height = film?.height ?? p.height;
   if (p.view) p.view({width, height, scale});
-  now = {p, css, scale, background, width, height, timeout, fonts: p.page ? p.page.fonts : () => none};
+  now = {job, p, css, scale, background, width, height, timeout, fonts: p.page ? p.page.fonts : () => none};
   setPage({width, height, scale, dir: p.publicDir, css, faces: now.fonts});
 }
-async function draw({id, frame, room, blind, dry, picture}) {
+async function draw(m) {
+  const {id, frame, room, blind, dry, picture} = m;
   const {p, css, scale, background, width, height, timeout, fonts} = now, t = performance.now(), lists = [p.heard, p.needs, p.left].filter(Boolean);
   if (p.loaded) await p.loaded(timeout);
   const at = (f) => settle(() => p.draw(f), {loaded: p.loaded, ms: timeout, again: () => lists.forEach((q) => (q.length = 0))});
@@ -35,6 +38,11 @@ async function draw({id, frame, room, blind, dry, picture}) {
     await at(frame < p.last() ? frame + 1 : frame - 1);
     tree = await at(frame);
     p.unseen();
+  }
+  // the graphics card has given up: once more, by the processor
+  if (fallen() !== null) {
+    await begin({...now.job, gpu: 'off'});
+    return draw(m);
   }
   const t1 = performance.now(), sounds = (p.heard || none).slice(), sheets = p.page ? p.page.left() : '', needs = [...new Set([...asked, ...(p.needs || none), ...lacking()])], left = p.left || none;
   if (blind) return {id, sounds, needs};
@@ -55,8 +63,12 @@ async function draw({id, frame, room, blind, dry, picture}) {
       await Promise.all(r.waits);
       continue;
     }
+    if (fallen() !== null) {
+      await begin({...now.job, gpu: 'off'});
+      return draw(m);
+    }
     const {head, blob, warnings} = r, all = picture ? warnings : [...new Set([...left, ...warnings])];
-    return dry ? {id, sounds, needs, warnings: all} : {id, head, blob, warnings: all, sounds, needs, ms: [t1 - t, performance.now() - t1]};
+    return dry ? {id, sounds, needs, warnings: all} : {id, head, blob, warnings: all, sounds, needs, by: drawnBy(), ms: [t1 - t, performance.now() - t1]};
   }
 }
 // one after the other: a frame may have to wait for something that it loads
