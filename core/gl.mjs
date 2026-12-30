@@ -143,13 +143,23 @@ const CAPS = new Map([['BLEND', 0], ['CULL_FACE', 1], ['DEPTH_TEST', 2], ['POLYG
 const LIMITS = {MAX_TEXTURE_SIZE: 16384, MAX_CUBE_MAP_TEXTURE_SIZE: 16384, MAX_3D_TEXTURE_SIZE: 2048, MAX_ARRAY_TEXTURE_LAYERS: 2048, MAX_VERTEX_ATTRIBS: 16, MAX_TEXTURE_IMAGE_UNITS: 32, MAX_VERTEX_TEXTURE_IMAGE_UNITS: 32, MAX_COMBINED_TEXTURE_IMAGE_UNITS: 64, MAX_VERTEX_UNIFORM_VECTORS: 4096, MAX_FRAGMENT_UNIFORM_VECTORS: 4096, MAX_VERTEX_UNIFORM_COMPONENTS: 16384, MAX_FRAGMENT_UNIFORM_COMPONENTS: 16384,
   MAX_VARYING_VECTORS: 31, MAX_VARYING_COMPONENTS: 124, MAX_SAMPLES: 4, SUBPIXEL_BITS: 8, MAX_DRAW_BUFFERS: 8, MAX_COLOR_ATTACHMENTS: 8, MAX_RENDERBUFFER_SIZE: 16384, MAX_UNIFORM_BUFFER_BINDINGS: 72, MAX_UNIFORM_BLOCK_SIZE: 65536, UNIFORM_BUFFER_OFFSET_ALIGNMENT: 256, MAX_VERTEX_UNIFORM_BLOCKS: 14, MAX_FRAGMENT_UNIFORM_BLOCKS: 14, MAX_COMBINED_UNIFORM_BLOCKS: 28, MAX_ELEMENT_INDEX: 1073741823, MAX_ELEMENTS_INDICES: 1048576, MAX_ELEMENTS_VERTICES: 1048576, MAX_TEXTURE_LOD_BIAS: 16,
   VERSION: 'WebGL 2.0 (OpenGL ES 3.0 Chromium)', SHADING_LANGUAGE_VERSION: 'WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)', VENDOR: 'WebKit', RENDERER: 'WebKit WebGL', IMPLEMENTATION_COLOR_READ_FORMAT: 0x1908, IMPLEMENTATION_COLOR_READ_TYPE: 0x1401, RED_BITS: 8, GREEN_BITS: 8, BLUE_BITS: 8, ALPHA_BITS: 8, DEPTH_BITS: 24, STENCIL_BITS: 8};
-const EXTENSIONS = {EXT_color_buffer_float: {}, EXT_color_buffer_half_float: {RGBA16F_EXT: 0x881a, RGB16F_EXT: 0x881b}, EXT_float_blend: {}, OES_texture_float_linear: {}, EXT_texture_filter_anisotropic: {TEXTURE_MAX_ANISOTROPY_EXT: 0x84fe, MAX_TEXTURE_MAX_ANISOTROPY_EXT: 0x84ff}, WEBGL_debug_renderer_info: {UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: 0x9246}, WEBGL_lose_context: {loseContext() {}, restoreContext() {}}};
+const EXTENSIONS = {EXT_color_buffer_float: {}, EXT_color_buffer_half_float: {RGBA16F_EXT: 0x881a, RGB16F_EXT: 0x881b}, EXT_float_blend: {}, OES_texture_float_linear: {}, EXT_texture_filter_anisotropic: {TEXTURE_MAX_ANISOTROPY_EXT: 0x84fe, MAX_TEXTURE_MAX_ANISOTROPY_EXT: 0x84ff}, WEBGL_debug_renderer_info: {UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: 0x9246}, WEBGL_lose_context: {}};
+/** What the first WebGL has as extensions. */
+const OLD = {
+  ANGLE_instanced_arrays: (g) => ({VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE: 0x88fe, drawArraysInstancedANGLE: (...a) => g.drawArraysInstanced(...a), drawElementsInstancedANGLE: (...a) => g.drawElementsInstanced(...a), vertexAttribDivisorANGLE: (...a) => g.vertexAttribDivisor(...a)}),
+  OES_vertex_array_object: (g) => ({VERTEX_ARRAY_BINDING_OES: 0x85b5, createVertexArrayOES: () => g.createVertexArray(), deleteVertexArrayOES: (a) => g.deleteVertexArray(a), isVertexArrayOES: (a) => g.isVertexArray(a), bindVertexArrayOES: (a) => g.bindVertexArray(a)}),
+  WEBGL_draw_buffers: (g) => ({...Object.fromEntries(Array.from({length: 8}, (_, i) => [[`COLOR_ATTACHMENT${i}_WEBGL`, 0x8ce0 + i], [`DRAW_BUFFER${i}_WEBGL`, 0x8825 + i]]).flat()), MAX_COLOR_ATTACHMENTS_WEBGL: 0x8cdf, MAX_DRAW_BUFFERS_WEBGL: 0x8824, drawBuffersWEBGL: (l) => g.drawBuffers(l)}),
+  EXT_blend_minmax: () => ({MIN_EXT: 0x8007, MAX_EXT: 0x8008}), OES_texture_half_float: () => ({HALF_FLOAT_OES: 0x8d61}), WEBGL_depth_texture: () => ({UNSIGNED_INT_24_8_WEBGL: 0x84fa}), EXT_sRGB: () => ({SRGB_EXT: 0x8c40, SRGB_ALPHA_EXT: 0x8c42, SRGB8_ALPHA8_EXT: 0x8c43}),
+  OES_standard_derivatives: () => ({FRAGMENT_SHADER_DERIVATIVE_HINT_OES: 0x8b8b}), OES_texture_float: () => ({}), OES_texture_half_float_linear: () => ({}), OES_element_index_uint: () => ({}), EXT_frag_depth: () => ({}), EXT_shader_texture_lod: () => ({}), WEBGL_color_buffer_float: () => ({RGBA32F_EXT: 0x8814}),
+};
 const LEAST = 1 << 16, face = (f) => ({func: GL.ALWAYS, ref: 0, mask: -1, write: -1, fail: GL.KEEP, zfail: GL.KEEP, zpass: GL.KEEP, f});
 
 /** One context. `native`: the calls of native/gl.rs, `pixels(source)`: {data, w, h} of a picture, video or canvas, `lack(what)`: called for what only a
  *  browser can do. */
 export class Context {
-  constructor(canvas, wish, {native, pixels, lack}) {
+  constructor(canvas, wish, {native, pixels, lack}, old = false) {
+    /** Whether the first WebGL was asked for: what it needed extensions for is there by itself, under other names. */
+    this.old = old;
     Object.defineProperty(this, 'canvas', {value: canvas, enumerable: true});
     this.at = {alpha: true, antialias: true, depth: true, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer: false, powerPreference: 'default', failIfMajorPerformanceCaveat: false, desynchronized: false, xrCompatible: false, ...Object.fromEntries(Object.entries(wish || {}).filter(([, v]) => v !== undefined))};
     Object.assign(this, {native, pixels, lack, ids: 0, list: new Int32Array(LEAST), n: 0, blobs: [], heavy: 0, me: native.open()});
@@ -193,7 +203,15 @@ export class Context {
     if (!this.n) return;
     const {list, n, blobs} = this;
     Object.assign(this, {n: 0, blobs: [], heavy: 0});
-    this.native.run(this.me, list.subarray(0, n), blobs);
+    if (!this.closed) this.safely(() => this.native.run(this.me, list.subarray(0, n), blobs));
+  }
+  /** What cannot be drawn after all is for a browser to do. */
+  safely(work) {
+    try {
+      work();
+    } catch (e) {
+      this.lack(`WebGL (${e.message.trim().split('\n')[0]})`);
+    }
   }
   /** The buffers of the canvas, in its size. */
   fit() {
@@ -240,7 +258,7 @@ export class Context {
       this.run();
       if (idle) return null;
       const data = new Uint8Array(w * h * 4);
-      this.native.show(this.me, this.screen[0], data);
+      if (!this.closed) this.safely(() => this.native.show(this.me, this.screen[0], data));
       this.shown = {data, w, h};
       this.dirty = false;
       if (!this.at.preserveDrawingBuffer) this.fresh = true;
@@ -248,7 +266,8 @@ export class Context {
     return this.shown;
   }
   close() {
-    this.native.shut(this.me);
+    this.closed = true;
+    this.end?.();
   }
 
   /* ----------------------------------------------------------------------------------------------------------- what can be asked */
@@ -257,10 +276,13 @@ export class Context {
   get drawingBufferHeight() { return this.fit(), this.size.height; }
   get drawingBufferFormat() { return this.at.alpha ? GL.RGBA8 : GL.RGB8; }
   getContextAttributes() { return {...this.at}; }
-  isContextLost() { return false; }
+  isContextLost() { return !!this.closed; }
   getError() { return 0; }
-  getSupportedExtensions() { return Object.keys(EXTENSIONS); }
-  getExtension(name) { return EXTENSIONS[name] ?? null; }
+  getSupportedExtensions() { return Object.keys(this.old ? {...EXTENSIONS, ...OLD} : EXTENSIONS); }
+  getExtension(name) {
+    if (name === 'WEBGL_lose_context') return {loseContext: () => this.close(), restoreContext() {}};
+    return EXTENSIONS[name] ?? (this.old ? OLD[name]?.(this) : null) ?? null;
+  }
   getShaderPrecisionFormat(_, p) { return p === GL.LOW_INT || p === GL.MEDIUM_INT || p === GL.HIGH_INT ? {rangeMin: 31, rangeMax: 30, precision: 0} : {rangeMin: 127, rangeMax: 127, precision: 23}; }
   getInternalformatParameter() { return new Int32Array([4]); }
   getParameter(p) {
@@ -452,8 +474,8 @@ export class Context {
   texStorage3D(t, levels, inner, w, h, d) { this.room_(this.pic(t)[0], inner, w, h, d, levels, true); }
   /** Pixels as they lie in a file, an array or an element, on their way to a place in a picture. */
   bring(x, level, side, X, Y, Z, w, h, d, format, type, from, at) {
-    const {store: s, buffers} = this.state;
-    let data = from, flip = +!!s[GL.UNPACK_FLIP_Y_WEBGL], row = s[GL.UNPACK_ROW_LENGTH] || 0, high = s[GL.UNPACK_IMAGE_HEIGHT] || 0, skip = [s[GL.UNPACK_SKIP_PIXELS] || 0, s[GL.UNPACK_SKIP_ROWS] || 0, s[GL.UNPACK_SKIP_IMAGES] || 0], align = s[GL.UNPACK_ALIGNMENT], one = 0;
+    const {store: s} = this.state;
+    let data = from, flip = +!!s[GL.UNPACK_FLIP_Y_WEBGL], times = +!!s[GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL], row = s[GL.UNPACK_ROW_LENGTH] || 0, high = s[GL.UNPACK_IMAGE_HEIGHT] || 0, skip = [s[GL.UNPACK_SKIP_PIXELS] || 0, s[GL.UNPACK_SKIP_ROWS] || 0, s[GL.UNPACK_SKIP_IMAGES] || 0], align = s[GL.UNPACK_ALIGNMENT], one = 0;
     if (typeof data === 'number') return this.lack('pixels from a buffer');
     if (data && !ArrayBuffer.isView(data)) {
       const p = this.pixels(data);
@@ -463,11 +485,11 @@ export class Context {
       row = p.w;
       high = 0;
       align = 1;
-      // an element comes as four bytes for each pixel, whatever is asked for
-      one = 1 + (p.flat ? 1 : 0);
+      // an element comes as four bytes for each pixel, whatever is asked for; an ImageBitmap has been turned already
+      one = 1;
+      if (p.flat) flip = times = 0;
     } else if (data && at) data = cut(data, at, 0);
-    if (data && w && h) this.emit(UPLOAD, x.id, level, X, Y, x.kind === 1 ? side : Z, w, h, d, format, type, row, high, ...skip, align, flip, +!!s[GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL], one, this.blob(data));
-    void buffers;
+    if (data && w && h) this.emit(UPLOAD, x.id, level, X, Y, x.kind === 1 ? side : Z, w, h, d, format, type, row, high, ...skip, align, flip, times, one, this.blob(data));
     return undefined;
   }
   texImage2D(t, level, inner, ...a) {
@@ -812,3 +834,5 @@ for (let n = 1; n <= 4; n++) {
   }
 }
 for (const n of ['beginQuery', 'endQuery', 'createQuery', 'getQueryParameter', 'createTransformFeedback', 'bindTransformFeedback', 'beginTransformFeedback', 'endTransformFeedback', 'transformFeedbackVaryings']) P[n] ??= function () { return this.lack(`gl.${n}()`); };
+/** The two kinds of contexts, as something can be asked for them. */
+for (const [n, old] of [['WebGL2RenderingContext', false], ['WebGLRenderingContext', true]]) kinds[n] = Object.defineProperty(class extends Context {}, Symbol.hasInstance, {value: (c) => c instanceof Context && c.old === old});

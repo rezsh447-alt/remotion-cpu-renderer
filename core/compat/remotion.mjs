@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import React from 'react';
 import {fileOf, media} from '../media.mjs';
+import {clock, PLACE} from '../remote.mjs';
 
 export {Easing, interpolate, interpolateColors, measureSpring, random, spring} from 'remotion-itself';
 
@@ -103,7 +104,10 @@ export const view_ = (v) => (v ? (view = v) : view);
 /** Stands for something of Remotion that is not known here: it may be imported, but not used. */
 export const stub_ = (name) => new Proxy(function () {}, {get: (o, k) => (k in o || typeof k === 'symbol' || k === '$$typeof' || k === 'then' ? o[k] : browser_(`${name}.${k}`)), apply: () => browser_(name), construct: () => browser_(name)});
 /** The few inner parts of Remotion that its other packages ask for. */
-export const Internals = new Proxy({Log: Object.fromEntries(['error', 'warn', 'info', 'verbose', 'trace'].map((k) => [k, () => {}])), useReportRenderError: () => (e) => cancelRender(e)}, {get: (o, k) => (k in o || typeof k === 'symbol' || k === 'then' ? o[k] : browser_(`Internals.${k}`))});
+export const Internals = new Proxy({Log: Object.fromEntries(['error', 'warn', 'info', 'verbose', 'trace'].map((k) => [k, () => {}])), useReportRenderError: () => (e) => cancelRender(e), useVideoEnabled: () => true, useAudioEnabled: () => true, useMediaStartsAt: () => Math.min(0, React.useContext(Clock).rel ?? 0),
+  useRemotionContexts: () => [Clock, Config, Trim].map((c) => React.useContext(c)), RemotionContextProvider: ({contexts, children}) => [Clock, Config, Trim].reduce((inside, c, i) => h(c.Provider, {value: contexts[i]}, inside), children), getOffthreadVideoSource: (o) => frameSource_(o)}, {get: (o, k) => (k in o || typeof k === 'symbol' || k === 'then' ? o[k] : browser_(`Internals.${k}`))});
+/** The address of a picture of a video, as useOffthreadVideoTexture() asks for it. */
+export const frameSource_ = ({src, currentTime, transparent}) => `frame:${Math.max(0, currentTime).toFixed(6)}:${transparent ? 1 : 0}:${src}`;
 const none = () => null, cannot = (name) => () => {
   left.push(`<${name}> is not drawn`);
   return null;
@@ -178,7 +182,7 @@ export const CanvasImage = flatly('CanvasImage', ({fit: how = 'fill', style, max
 /** Loading that a frame has to wait for. */
 const open = new Map();
 let handles = 0, wake = [], lost = null;
-export const delayRender = (label, {timeoutInMilliseconds, retries = 0} = {}) => (open.set(++handles, {label: label || 'no label', since: Date.now(), ms: timeoutInMilliseconds, retries}), handles);
+export const delayRender = (label, {timeoutInMilliseconds, retries = 0} = {}) => ((unseen = false), open.set(++handles, {label: label || 'no label', since: clock(), ms: timeoutInMilliseconds, retries}), handles);
 export const continueRender = (handle) => {
   if (handle === undefined) throw new Error('continueRender() needs the number that delayRender() gave');
   open.delete(handle);
@@ -189,16 +193,34 @@ export const cancelRender = (e) => {
   wake.splice(0).forEach((f) => f());
   throw lost;
 };
+/** What the threads of the film's own code are doing: each gives a promise, or null (see worker.mjs). */
+export const threads_ = new Set();
+let unseen = false;
+/** Whether a thread has answered and nobody has asked for time to draw it. A 3D scene that has just come to be does not notice that its letters are
+ *  there now: it shows them from the next frame on. */
+export const unseen_ = () => {
+  const was = unseen;
+  unseen = false;
+  return was;
+};
 /** Waits for what is loading; true when there was something to wait for. With `changed` it comes back as soon as something else is known
  *  too: the picture may have changed. `ms`: how long a loading may take unless it says so itself. */
 export async function loaded(ms = 30000, changed) {
-  const waited = open.size > 0;
+  let waited = open.size > 0;
+  // a thread that is at work on something for the picture
+  if (!waited && !lost) for (const busy of threads_) {
+    const work = busy();
+    if (work) {
+      await work;
+      waited = unseen = true;
+    }
+  }
   while (open.size && !lost) {
     let timer;
     const end = ({since, ms: own, retries}) => since + (own ?? ms) * (1 + retries), next = Math.min(...[...open.values()].map(end));
-    await Promise.race([new Promise((r) => wake.push(r)), new Promise((r) => (timer = setTimeout(r, Math.max(1, next - Date.now())))), ...(changed ? [changed()] : [])]);
+    await Promise.race([new Promise((r) => wake.push(r)), new Promise((r) => (timer = setTimeout(r, Math.max(1, next - clock())))), ...(changed ? [changed()] : [])]);
     clearTimeout(timer);
-    const late = [...open.values()].filter((q) => Date.now() >= end(q));
+    const late = [...open.values()].filter((q) => clock() >= end(q));
     if (late.length) throw new Error(`delayRender() was called ("${late.map((q) => q.label).join('", "')}") and not continued within ${(late[0].ms ?? ms) / 1000} seconds`);
     if (changed) break;
   }
@@ -209,8 +231,9 @@ export const useDelayRender = () => ({delayRender, continueRender, cancelRender}
 /** fetch() that also knows the files of the project. */
 export const fetch_ = async (input, init) => {
   const url = String(input?.url ?? input);
-  if (/^(https?|data|blob):/i.test(url)) return globalThis.fetch(input, init);
-  const file = fileOf(url, publicDir), there = fs.existsSync(file) && fs.statSync(file).isFile();
+  const near = url.startsWith(PLACE) ? url.slice(PLACE.length - 1) : url;
+  if (/^(https?|data|blob):/i.test(near)) return globalThis.fetch(input, init);
+  const file = fileOf(near, publicDir), there = fs.existsSync(file) && fs.statSync(file).isFile();
   return there ? new Response(fs.readFileSync(file), {headers: {'content-type': TYPES[path.extname(file).slice(1).toLowerCase()] || 'application/octet-stream', 'content-length': String(fs.statSync(file).size)}}) : new Response('Not found', {status: 404, statusText: `There is no ${file}`});
 };
 const TYPES = {json: 'application/json', srt: 'text/plain', vtt: 'text/vtt', txt: 'text/plain', csv: 'text/csv', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', mp3: 'audio/mpeg', wav: 'audio/wav', mp4: 'video/mp4', webm: 'video/webm'};

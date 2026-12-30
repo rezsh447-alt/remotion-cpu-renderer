@@ -1,5 +1,6 @@
 /** Runs React components without a DOM: function and class components, hooks, context, effects. The result is a plain tree of host elements
  *  {t, p, c}. A component keeps its state by its place in the tree for as long as it is there, as in React. */
+import './mode.mjs';
 import {createRequire} from 'node:module';
 import path from 'node:path';
 import {asked, element, handmade, named} from './dom.mjs';
@@ -91,6 +92,12 @@ const memo = (make, deps) => {
 const value = (ctx) => {
   for (let s = scope; s; s = s.up) if (s.ctx === ctx) return s.value;
   return ctx._currentValue;
+};
+/** The contexts round the component that is being called, from the inside out: [[context, value], ...]. */
+export const contexts = () => {
+  const out = new Map();
+  for (let s = scope; s; s = s.up) if (!out.has(s.ctx)) out.set(s.ctx, s.value);
+  return [...out];
 };
 /** What a promise gave. Until then the component is left out and called again. */
 const known = new WeakMap();
@@ -332,7 +339,8 @@ function leave(i) {
  *  the tree has to be evaluated again: a state has changed, or something has come that it was waiting for. */
 export async function commit() {
   if (pending.length) {
-    await Promise.all(pending);
+    // a state may change what is waited for: a 3D scene holds its canvas back for as long as something in it is loading
+    await Promise.race([Promise.all(pending), changed()]);
     return true;
   }
   for (const [k, i] of live) if (i.seen !== turn) {

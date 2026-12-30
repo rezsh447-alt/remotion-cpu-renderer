@@ -1,0 +1,131 @@
+/** WebGL for a film's code: who draws it, pictures and videos as textures, and what of it only a browser can do. */
+import {spawn, spawnSync} from 'node:child_process';
+import path from 'node:path';
+import {gl} from '../native/build.mjs';
+import {Context, kinds} from './gl.mjs';
+import {frameAt, media, seekTo} from './media.mjs';
+import {lose} from './remote.mjs';
+
+export {kinds};
+const SHADERS = path.join(process.cwd(), 'node_modules', '.cache', 'remotion-cpu-renderer', 'shaders');
+
+/* ------------------------------------------------------------------------------------------------------------- who draws */
+
+let who = null;
+/** Work that a browser would do somewhere else: it does not count as time that the film has taken to load something. */
+const aside = (f) => (...a) => {
+  const t = Date.now();
+  try {
+    return f(...a);
+  } finally {
+    lose(Date.now() - t);
+  }
+};
+function drawer() {
+  if (who) return who;
+  const g = aside(gl)();
+  return (who = {name: 'the processor', card: false, open: () => g.open(0), run: aside(g.run), show: aside(g.show), read: aside(g.read), peek: aside(g.peek), shut: g.shut, lib: (rust) => g.shader(rust, SHADERS)});
+}
+
+/* ------------------------------------------------------------------------------------------------------------ the contexts */
+
+const open = new Set(), gone = new FinalizationRegistry(({native, me}) => native.shut(me));
+/** What the contexts of this film have asked for that is not drawn: it is missing in every frame from then on. */
+export const lacking = () => [...new Set([...open].flatMap((r) => [...r.lacks]))];
+/** The context of a canvas. */
+export function webgl(canvas, wish, old) {
+  const native = drawer(), lacks = new Set(), c = new Context(canvas, wish, {native, lack: (what) => void lacks.add(what), pixels: (q) => {
+    const p = q === null || q === undefined ? null : q.bitmap ? q.bitmap() : q;
+    if (p?.data && !p.data.BYTES_PER_ELEMENT) throw new TypeError('This is no picture');
+    return p && {data: p.data, w: p.width, h: p.height, flat: p instanceof ImageBitmap};
+  }}, old), record = {lacks, native, me: c.me, end: () => {
+    if (!open.delete(record)) return;
+    gone.unregister(c);
+    native.shut(c.me);
+  }};
+  c.end = record.end;
+  open.add(record);
+  gone.register(c, record, c);
+  return c;
+}
+/** Another film begins. */
+export const clear = () => {
+  for (const r of [...open]) r.end();
+};
+
+/* ------------------------------------------------------------------------------------------------------- pictures as pixels */
+
+/** A picture as FFmpeg writes it (PAM): four bytes for each pixel, from the top. */
+function unpack(out) {
+  const end = out.indexOf('ENDHDR\n'), of = (k) => Number(out.toString('latin1', 0, end).match(new RegExp(`${k} (\\d+)`))?.[1]);
+  if (end < 0) return null;
+  const width = of('WIDTH'), height = of('HEIGHT');
+  return {data: new Uint8Array(out.buffer, out.byteOffset + end + 7, 4 * width * height), width, height};
+}
+const ask = (input, more = []) => ['-nostdin', '-v', 'error', ...input, '-frames:v', '1', ...more, '-pix_fmt', 'rgba', '-c:v', 'pam', '-f', 'image2pipe', '-'];
+const known = new Map();
+let held = 0;
+const keep = (key, make) => {
+  let p = known.get(key);
+  if (p) known.delete(key);
+  else {
+    p = make();
+    if (!p) return null;
+    held += p.data.length;
+  }
+  known.set(key, p);
+  // the ones that were asked for last stay
+  for (const [k, q] of known) if (held > 2 ** 28 && known.size > 1) known.delete(k), (held -= q.data.length);
+  return p;
+};
+const run = aside((args) => {
+  const r = spawnSync('ffmpeg', args, {windowsHide: true, maxBuffer: 2 ** 31 - 1});
+  if (r.error) throw new Error(`FFmpeg is needed on the PATH (${r.error.message})`);
+  return r.status || !r.stdout.length ? null : unpack(r.stdout);
+});
+/** The pixels of a picture file. */
+export const picture = (file) => keep(file, () => run(ask(['-i', file])));
+/** The pixels of a video at a time; `clear`: with its transparency. */
+export function moment(file, at, clear) {
+  const film = media(file);
+  if (!film?.times) return null;
+  const i = frameAt(film.times, at), from = seekTo(film.times, i), filter = [film.plain && (film.w >= 1280 || film.h >= 720) ? 'setparams=colorspace=bt709' : '', film.filter].filter(Boolean).join(',');
+  return keep(`${file}*${i}*${!!clear}`, () => run(ask([...(clear && film.alpha && film.decoder ? ['-c:v', film.decoder] : []), ...(from > 0 ? ['-ss', from.toFixed(6)] : []), '-i', file, '-map', '0:v:0'], [...(filter ? ['-vf', filter] : []), ...(filter.includes('zscale') ? [] : ['-sws_flags', 'accurate_rnd+full_chroma_int'])])));
+}
+/** The pixels of a file that lies in memory. */
+const decode = (bytes) => new Promise((yes, no) => {
+  const p = spawn('ffmpeg', ask(['-i', '-']).slice(1), {windowsHide: true}), out = [];
+  p.stdout.on('data', (d) => out.push(d));
+  p.stderr.resume();
+  p.stdin.on('error', () => {});
+  p.on('error', no);
+  p.on('close', () => {
+    const q = out.length ? unpack(Buffer.concat(out)) : null;
+    if (q) yes(q);
+    else no(new DOMException('The source image could not be decoded.', 'InvalidStateError'));
+  });
+  p.stdin.end(bytes);
+});
+
+export class ImageData {
+  constructor(data, width, height) {
+    if (typeof data === 'number') [data, width, height] = [new Uint8ClampedArray(4 * data * width), data, width];
+    Object.assign(this, {data, width, height: height ?? data.length / 4 / width, colorSpace: 'srgb'});
+  }
+}
+export class ImageBitmap {
+  constructor(p) { Object.assign(this, p); }
+  close() { Object.assign(this, {data: new Uint8Array(0), width: 0, height: 0}); }
+}
+/** createImageBitmap(): a file, a picture, a canvas or a part of it, ready to be a texture. */
+export async function bitmap(source, ...more) {
+  const how = typeof more.at(-1) === 'object' ? more.pop() : {}, p = source instanceof Blob ? await decode(Buffer.from(await source.arrayBuffer())) : source.bitmap ? source.bitmap() : source;
+  if (!p?.data) throw new DOMException('The source image could not be decoded.', 'InvalidStateError');
+  const [x, y, w, h] = more.length >= 4 ? more : [0, 0, p.width, p.height], out = new Uint8Array(4 * w * h), from = new Uint8Array(p.data.buffer, p.data.byteOffset, p.data.length), clean = how.premultiplyAlpha === 'none';
+  for (let j = 0; j < h; j++) {
+    const row = how.imageOrientation === 'flipY' ? h - 1 - j : j;
+    if (y + row >= 0 && y + row < p.height && x >= 0) out.set(from.subarray(4 * ((y + row) * p.width + x), 4 * ((y + row) * p.width + Math.min(p.width, x + w))), 4 * j * w);
+  }
+  if (!clean) for (let i = 0; i < out.length; i += 4) if (out[i + 3] < 255) for (let c = 0; c < 3; c++) out[i + c] = Math.round((out[i + c] * out[i + 3]) / 255);
+  return new ImageBitmap({data: out, width: w, height: h});
+}

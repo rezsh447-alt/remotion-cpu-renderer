@@ -735,6 +735,19 @@ impl Renderer {
                 }
                 self.pool[u(0)..u(0) + w * h].copy_from_slice(&self.files[&file]);
             }
+            // [w, h, to, where its bytes lie, whether its colours are multiplied already]
+            "raw" => {
+                let (dst, from, done) = (u(0), u(1), a[2].num() != 0.);
+                self.crew.run(h.div_ceil(8), &|k| for y in k * 8..(k * 8 + 8).min(h) {
+                    let row = pool.row_mut(dst + y * w, w);
+                    for (x, o) in row.chunks_exact_mut(4).enumerate() {
+                        let c: [u8; 4] = d.at(from + 4 * (y * w + x));
+                        let q = if done { 1. } else { c[3] as f32 / 255. };
+                        for i in 0..3 { o[i] = c[i] as f32 * q / 255.; }
+                        o[3] = c[3] as f32 / 255.;
+                    }
+                });
+            }
             // [w, h, to, file, frame, seconds to start from for it, filter, with transparency, decoder]
             "video" => {
                 let (clear, dst) = (a[5].num() != 0., u(0));

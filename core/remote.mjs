@@ -6,9 +6,17 @@ import {Readable} from 'node:stream';
 import {pipeline} from 'node:stream/promises';
 
 const STORE = path.join(process.cwd(), 'node_modules', '.cache', 'remotion-cpu-renderer', 'remote'), known = new Map();
+/** The address of the page that the film seems to be. */
+export const PLACE = 'http://localhost:3000/';
 export const remote = (src) => /^(https?:)?\/\//i.test(src);
 const TYPES = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/svg+xml': 'svg', 'image/avif': 'avif', 'image/bmp': 'bmp', 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov', 'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/mp4': 'm4a', 'audio/aac': 'aac', 'audio/ogg': 'ogg'};
 const hash = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 24);
+
+let lost = 0;
+/** Time that this thread has spent on drawing or on building something, in milliseconds: nothing could load meanwhile. */
+export const lose = (ms) => void (lost += ms);
+/** The time without that, for everything that may not take too long. */
+export const clock = () => Date.now() - lost;
 
 /** Thrown where something is wanted that is still on its way. `ready` settles when it is worth asking again. */
 export class Waiting extends Error {

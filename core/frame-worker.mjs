@@ -5,6 +5,7 @@ import {setPage} from './dom.mjs';
 import {asked, forget} from './react.mjs';
 import {forgetRemote, Waiting} from './remote.mjs';
 import {settle} from './settle.mjs';
+import {clear, lacking} from './stage.mjs';
 import {Frame} from './svg.mjs';
 
 const programs = new Map(), none = [];
@@ -14,6 +15,7 @@ async function begin({url, film, scale, background, env, timeout}) {
   now = null;
   Object.assign(process.env, env);
   forget();
+  clear();
   forgetRemote();
   if (!programs.has(url)) programs.set(url, await import(url));
   const {default: p, CSS_: css = ''} = programs.get(url), run = (make, more) => settle(make, {loaded: p.loaded, ms: timeout, ...more});
@@ -21,13 +23,20 @@ async function begin({url, film, scale, background, env, timeout}) {
   const width = film?.width ?? p.width, height = film?.height ?? p.height;
   if (p.view) p.view({width, height, scale});
   now = {p, css, scale, background, width, height, timeout, fonts: p.page ? p.page.fonts : () => none};
-  setPage({width, height, dir: p.publicDir, css, faces: now.fonts});
+  setPage({width, height, scale, dir: p.publicDir, css, faces: now.fonts});
 }
 async function draw({id, frame, room, blind, dry, picture}) {
   const {p, css, scale, background, width, height, timeout, fonts} = now, t = performance.now(), lists = [p.heard, p.needs, p.left].filter(Boolean);
   if (p.loaded) await p.loaded(timeout);
-  let tree = await settle(() => p.draw(frame), {loaded: p.loaded, ms: timeout, again: () => lists.forEach((q) => (q.length = 0))});
-  const t1 = performance.now(), sounds = (p.heard || none).slice(), sheets = p.page ? p.page.left() : '', needs = [...asked, ...(p.needs || none)], left = p.left || none;
+  const at = (f) => settle(() => p.draw(f), {loaded: p.loaded, ms: timeout, again: () => lists.forEach((q) => (q.length = 0))});
+  let tree = await at(frame);
+  // there and back, so that everything is drawn anew
+  if (p.unseen?.() && p.last() > 0) {
+    await at(frame < p.last() ? frame + 1 : frame - 1);
+    tree = await at(frame);
+    p.unseen();
+  }
+  const t1 = performance.now(), sounds = (p.heard || none).slice(), sheets = p.page ? p.page.left() : '', needs = [...new Set([...asked, ...(p.needs || none), ...lacking()])], left = p.left || none;
   if (blind) return {id, sounds, needs};
   // a picture of the whole frame that something else has drawn
   if (picture) tree = [{t: 'img', p: {src: pathToFileURL(picture).href, style: {position: 'absolute', left: 0, top: 0, width, height}}, c: []}];

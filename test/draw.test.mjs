@@ -87,7 +87,7 @@ test('whatever is not read is said', async () => {
     [await say('<div style={{perspective: 500, columnCount: 2}} />'), /columns are not read/], [await svg('<g style={{mixBlendMode: "plus-darker"}}><rect width={9} height={9} /></g>'), /mixBlendMode plus-darker/],
     [await svg('<radialGradient id="a" fr="0.2"><stop stopColor="red" /></radialGradient><rect width={9} height={9} fill="url(#a)" />'), /fr of <radialGradient>/],
     [await svg('<filter id="a"><feFlood floodColor="red" x={0} width={5} /></filter><rect width={9} height={9} filter="url(#a)" />'), /x of <feFlood>.*width of <feFlood>/],
-    [await say('<canvas />'), /<canvas>/], [await svg('<video />'), /<video>/],
+    [await svg('<video />'), /<video>/],
   ]) assert.match(text, it);
   assert.equal(await svg('<filter id="a" primitiveUnits="userSpaceOnUse"><feTurbulence baseFrequency="0.1" stitchTiles="noStitch" /></filter><rect width={9} height={9} filter="url(#a)" /><text y={50} letterSpacing="0.1em">a</text>'), '');
 });

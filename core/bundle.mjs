@@ -1,4 +1,5 @@
 /** Bundles a picture program (TSX/JSX and whatever it imports) into one module that shares the project's React. */
+import './mode.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {createRequire} from 'node:module';
@@ -30,7 +31,7 @@ const names = async (file) => {
 export async function bundle(source, resolveDir = HOME, name = 'program', entry = '', {webpackOverride} = {}) {
   const compat = (f) => path.join(ROOT, 'core/compat', f);
   // modules with large state (fonts) are shared with the renderer instead of copied into every program
-  const shared = {name: 'shared', setup: (b) => b.onResolve({filter: /(core\/(text|geom)|^\.\.\/(media|dom|fonts|react|remote))\.mjs$/}, (a) => (a.path.startsWith('../') && !a.importer.startsWith(ROOT) ? undefined : {path: pathToFileURL(path.join(ROOT, 'core', path.basename(a.path))).href, external: true}))};
+  const shared = {name: 'shared', setup: (b) => b.onResolve({filter: /(core\/(text|geom)|^\.\.\/(media|dom|fonts|react|remote|stage))\.mjs$/}, (a) => (a.path.startsWith('../') && !a.importer.startsWith(ROOT) ? undefined : {path: pathToFileURL(path.join(ROOT, 'core', path.basename(a.path))).href, external: true}))};
   const geo = {name: 'geo', setup: (b) => b.onResolve({filter: /^d3-geo$/}, (a) => ({path: path.basename(a.importer) === 'geo.mjs' ? createRequire(import.meta.url).resolve('d3-geo') : compat('geo.mjs')}))};
   // a film's own files only define things, so whatever is not used is left out; the entry file calls registerRoot()
   const pure = {name: 'pure', setup: (b) => b.onResolve({filter: /^\./}, async (a) => {
@@ -46,6 +47,11 @@ export async function bundle(source, resolveDir = HOME, name = 'program', entry 
     b.onLoad({filter: /^remotion$/, namespace: 'instead'}, async () => {
       const [all, own] = await Promise.all([real, compat('remotion.mjs')].map(names)), more = all.filter((n) => !own.includes(n) && n !== 'default'), same = more.filter((n) => /^(VERSION|HTML_IN|assertValid|absoluteFillSchema)/.test(n));
       return {resolveDir: ROOT, contents: `export * from ${JSON.stringify(slash(compat('remotion.mjs')))};\nimport {stub_} from ${JSON.stringify(slash(compat('remotion.mjs')))};\n${same.length ? `export {${same.join(', ')}} from 'remotion-itself';\n` : ''}${more.filter((n) => !same.includes(n)).map((n) => `export const ${n} = /* @__PURE__ */ stub_('${n}');`).join('\n')}`};
+    });
+    b.onResolve({filter: /^remotion\/no-react$/}, () => ({path: 'no-react', namespace: 'instead', sideEffects: false}));
+    b.onLoad({filter: /^no-react$/, namespace: 'instead'}, () => {
+      const own = JSON.stringify(slash(path.join(path.dirname(real), 'no-react.mjs')));
+      return {resolveDir: ROOT, contents: `export * from ${own};\nimport {NoReactInternals as its} from ${own};\nimport {frameSource_} from ${JSON.stringify(slash(compat('remotion.mjs')))};\nexport const NoReactInternals = {...its, getOffthreadVideoSource: frameSource_};`};
     });
     b.onResolve({filter: /^media-utils-itself$/}, () => {
       for (const dir of [resolveDir, HOME, process.env.REMOTION_IN].filter(Boolean)) try {
@@ -66,13 +72,15 @@ export async function bundle(source, resolveDir = HOME, name = 'program', entry 
       return {path: r.path, namespace: 'sheet', sideEffects: false};
     });
     b.onLoad({filter: /.*/, namespace: 'sheet'}, () => ({contents: 'export default new Proxy({}, {get: (_, k) => String(k)})'}));
-    b.onLoad({filter: /\.(png|jpe?g|webp|gif|bmp|avif|svg|mp4|mov|webm|mkv|m4v|mp3|wav|aac|m4a|ogg|opus|flac|woff2?|ttf|otf)$/i}, (a) => ({contents: `export default ${JSON.stringify(pathToFileURL(a.path).href)}; // ${fs.statSync(a.path).size} ${fs.statSync(a.path).mtimeMs}`}));
+    b.onLoad({filter: /\.(png|jpe?g|webp|gif|bmp|avif|svg|mp4|mov|webm|mkv|m4v|mp3|wav|aac|m4a|ogg|opus|flac|woff2?|ttf|otf|glb|gltf|hdr|exr|ktx2|bin)$/i}, (a) => ({contents: `export default ${JSON.stringify(pathToFileURL(a.path).href)}; // ${fs.statSync(a.path).size} ${fs.statSync(a.path).mtimeMs}`}));
   }};
   const out = await esbuild.build({
     stdin: {contents: source, resolveDir, loader: 'tsx', sourcefile: `${name}.program.tsx`},
-    bundle: true, write: false, format: 'esm', platform: 'node', target: 'node22', supported: {'top-level-await': true}, jsx: 'automatic', logLevel: 'silent', charset: 'utf8', plugins: [shared, geo, assets, pure, itself], metafile: true,
+    bundle: true, write: false, format: 'esm', platform: 'node', mainFields: ['module', 'main'], target: 'node22', supported: {'top-level-await': true}, jsx: 'automatic', logLevel: 'silent', charset: 'utf8', plugins: [shared, geo, assets, pure, itself], metafile: true,
     inject: [compat('browser.mjs')],
-    alias: {...(await aliases(webpackOverride)), '@remotion/media': compat('media.mjs'), '@remotion/media-utils': compat('media-utils.mjs'), 'react/jsx-runtime': compat('jsx.mjs'), 'react/jsx-dev-runtime': compat('jsx.mjs')}, external: ['react', 'color-name'], nodePaths: [path.join(HOME, 'node_modules')],
+    alias: {...(await aliases(webpackOverride)), '@remotion/media': compat('media.mjs'), '@remotion/media-utils': compat('media-utils.mjs'), 'its-fine': compat('fiber.mjs'), 'react/jsx-runtime': compat('jsx.mjs'), 'react/jsx-dev-runtime': compat('jsx.mjs')}, external: ['react', 'color-name'], nodePaths: [path.join(HOME, 'node_modules')],
+    // packages of the older kind ask for React with require()
+    banner: {js: `import {createRequire as require_} from 'node:module';\nconst require = require_(${JSON.stringify(path.join(HOME, 'package.json'))});`},
     loader: {'.md': 'text', '.txt': 'text'}, define: {'process.env.NODE_ENV': '"production"'},
   });
   const code = out.outputFiles[0].text;
@@ -119,14 +127,15 @@ export async function compositions({entry, props = {}, publicDir = path.join(HOM
 export async function composition(id, {entry, props = {}, publicDir = path.join(HOME, 'public'), webpackOverride, resolved} = {}) {
   const file = entryFile(entry), q = JSON.stringify(slash(file));
   const program = await bundle(`import ${q};
-import {heard, left, loaded, load_, needs, one_, public_, Root as Play_, view_} from 'remotion';
+import {heard, left, loaded, load_, needs, one_, public_, Root as Play_, unseen_, view_} from 'remotion';
 import {page_} from ${JSON.stringify(slash(path.join(ROOT, 'core/compat/browser.mjs')))};
 public_(${JSON.stringify(slash(publicDir))});
 let Film_, film_;
-export default {heard, left, loaded, needs, page: page_, view: view_, publicDir: ${JSON.stringify(slash(publicDir))},
+export default {heard, left, loaded, needs, unseen: unseen_, page: page_, view: view_, publicDir: ${JSON.stringify(slash(publicDir))},
   describe: (run) => one_(run, ${JSON.stringify(id)}, ${JSON.stringify(props)}),
   /** To be called once in every thread that draws, with what describe() gave. */
   begin: async (film, run) => void ([Film_, film_] = [await load_(run, ${JSON.stringify(id)}, ${JSON.stringify(props)}), film]),
+  last: () => film_.durationInFrames - 1,
   draw: (f) => <Play_ frame={f} config={film_}><Film_ {...film_.props} /></Play_>};
 `, path.dirname(file), id.toLowerCase(), file, {webpackOverride});
   const one = resolved ?? (await ask(program.url, publicDir, (p, run) => p.describe(run)));

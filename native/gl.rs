@@ -166,7 +166,7 @@ struct Lib {
     done: Condvar,
 }
 static LIBS: Mutex<Vec<(String, Arc<Lib>)>> = Mutex::new(Vec::new());
-fn lib(path: String, make: Vec<String>) -> usize {
+fn lib(path: String, make: Vec<String>, text: String) -> usize {
     let mut all = LIBS.lock().unwrap();
     if let Some(i) = all.iter().position(|l| l.0 == path) {
         return i;
@@ -193,27 +193,35 @@ fn lib(path: String, make: Vec<String>) -> usize {
             }
             *n += 1;
         }
-        let part = format!("{path}.{}.part", std::process::id());
-        let r = std::process::Command::new(&make[0])
-            .args(&make[1..])
-            .args(["-o", &part])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| e.to_string())
-            .and_then(|o| {
-                if o.status.success() {
-                    std::fs::rename(&part, &path).or_else(|e| if std::path::Path::new(&path).exists() { Ok(()) } else { Err(e) }).map_err(|e| e.to_string())
-                } else {
-                    Err(String::from_utf8_lossy(&o.stderr).chars().take(1500).collect())
-                }
-            })
-            .and_then(|_| load(&path));
+        let r = compile(&path, &make, &text).and_then(|_| load(&path));
         *FREE.0.lock().unwrap() -= 1;
         FREE.1.notify_one();
         *l.made.lock().unwrap() = Some(r);
         l.done.notify_all();
     });
     all.len() - 1
+}
+/// Calls the compiler with what `make` says; it reads the shader from us and writes into a folder of its own, where it may leave other files too.
+fn compile(path: &str, make: &[String], text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let dir = format!("{path}.{}.part", std::process::id());
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let part = format!("{dir}/shader");
+    let mut c = std::process::Command::new(&make[0]);
+    c.args(&make[1..]).args(["-o", &part, "-"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // no window
+    let r = c.spawn().map_err(|e| e.to_string()).and_then(|mut p| {
+        let _ = p.stdin.take().unwrap().write_all(text.as_bytes());
+        let o = p.wait_with_output().map_err(|e| e.to_string())?;
+        if !o.status.success() {
+            return Err(String::from_utf8_lossy(&o.stderr).chars().take(1500).collect());
+        }
+        // another process may have been first
+        std::fs::rename(&part, path).or_else(|e| if std::path::Path::new(path).exists() { Ok(()) } else { Err(e) }).map_err(|e| e.to_string())
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    r
 }
 static WAITED: AtomicU32 = AtomicU32::new(0);
 fn ready(i: usize) -> Result<Shader, String> {
@@ -2920,7 +2928,7 @@ unsafe fn act(env: V, which: usize, args: &[V; 12]) -> Result<V, String> {
                 drop(c);
                 none
             }
-            "lib" => give(lib(text(args[0]), list(args[1]).into_iter().map(text).collect()) as f64),
+            "lib" => give(lib(text(args[0]), list(args[1]).into_iter().map(text).collect(), text(args[2])) as f64),
             // the name of the graphics card, if one can be used
             "card" => {
                 let s = card::find(&list(args[0]).into_iter().map(text).collect::<Vec<_>>())?;

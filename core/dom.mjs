@@ -1,11 +1,12 @@
 /** Elements for a film's code: what a ref holds, and what document.createElement() gives. They can be measured, changed and put together.
  *  Whatever else a real page could do says that it needs a browser. */
-import {find} from './css.mjs';
+import {find, media as answers} from './css.mjs';
 import {flatten, ID, Poly, polyLength} from './geom.mjs';
 import {mapBox} from './html.mjs';
 import {parseHtml, styleOf} from './markup.mjs';
 import {fileOf, media} from './media.mjs';
-import {arrive} from './remote.mjs';
+import {arrive, PLACE} from './remote.mjs';
+import {moment, picture, webgl} from './stage.mjs';
 import {Frame} from './svg.mjs';
 import {layout, tune} from './text.mjs';
 import {len, longhands} from './values.mjs';
@@ -77,6 +78,13 @@ const rect = ([x, y, r, b]) => {
   return Object.defineProperty(q, 'toJSON', {value: () => ({...q})});
 };
 
+/** What an address means that stands for a picture of a video (see frameSource_() in compat/remotion.mjs). */
+const frameOf = (s) => {
+  const m = String(s).match(/^frame:([\d.]+):([01]):([\s\S]*)$/);
+  return m && {at: Number(m[1]), clear: m[2] === '1', src: m[3]};
+};
+/** Width and height of what an address leads to, or null. */
+const extent = (s) => new Frame(1, 1, 1, page.dir).pixels(frameOf(s)?.src ?? s);
 class Element {
   constructor(tag) {
     this.localName = tag;
@@ -94,6 +102,9 @@ class Element {
     this.kids = null;
     this.on = {};
     this.scrollTop = this.scrollLeft = 0;
+    /** A canvas: the context that it has. A video: who waits for its next picture. */
+    this.gl = this.flat = null;
+    this.calls = [];
   }
   get [OWN]() { return this; }
   get tagName() { return /^[a-z][a-z0-9]*$/.test(this.localName) && !DRAWN.has(this.localName) ? this.localName.toUpperCase() : this.localName; }
@@ -101,8 +112,11 @@ class Element {
   get ownerDocument() { return world.document; }
   /** React's element of the tree that is being made. */
   own(el) {
+    const at = this.el?.p['data-at'];
     this.el = el;
     this.key = keyOf(el);
+    // whoever waits for the next picture of a video
+    if (this.calls.length && at !== el.p['data-at']) for (const f of this.calls.splice(0)) f(performance.now(), {width: this.videoWidth, height: this.videoHeight, mediaTime: this.currentTime});
     el.node = this.me;
   }
   node() {
@@ -331,6 +345,11 @@ class Element {
   }
 
   /* pictures */
+  get href() {
+    const to = this.attrs.href ?? this.el?.p.href;
+    return this.localName !== 'a' || to === undefined ? String(to ?? '') : URL.canParse(to, PLACE) ? new URL(to, PLACE).href : String(to);
+  }
+  set href(v) { this.setAttribute('href', v); }
   get src() { return String(this.attrs.src ?? this.el?.p.src ?? ''); }
   set src(v) {
     this.attrs.src = String(v);
@@ -341,9 +360,9 @@ class Element {
       this.on[`on${k}`]?.call(this.me, e);
       for (const f of this.on[k] || []) f.call(this.me, e);
     };
-    this.ready = arrive(at).then(() => {
+    this.ready = arrive(frameOf(at)?.src ?? at).then(() => {
       if (this.attrs.src !== at) return;
-      this.size = new Frame(1, 1, 1, page.dir).pixels(at);
+      this.size = extent(at);
       if (!this.size) throw new Error(`There is no picture at ${at.slice(0, 100)}`);
     });
     this.ready.then(() => call('load', {type: 'load', target: this.me}), (e) => call('error', e));
@@ -351,7 +370,7 @@ class Element {
   get complete() { return !this.src || !!this.size; }
   get naturalWidth() { return this.size?.[0] ?? this.natural(0); }
   get naturalHeight() { return this.size?.[1] ?? this.natural(1); }
-  natural(k) { return this.src ? new Frame(1, 1, 1, page.dir).pixels(this.src)?.[k] ?? 0 : 0; }
+  natural(k) { return this.src ? extent(this.src)?.[k] ?? 0 : 0; }
   get width() { return this.pixels('width', 0); }
   set width(v) { this.setAttribute('width', v); }
   get height() { return this.pixels('height', 1); }
@@ -369,13 +388,39 @@ class Element {
     throw new Error(`There is no picture at ${src.slice(0, 100)}`);
   }
   /* videos: they stand where the film wants them */
+  /** Its pixels, as a texture takes them: {data, width, height}, colours not multiplied. */
+  bitmap() {
+    const e = this[OWN], src = String((e.localName === 'image' ? e.getAttribute('href') : e.src) || '');
+    if (e.localName === 'canvas') {
+      const q = e.seen();
+      if (!q) return !e.gl && !e.flat ? {data: new Uint8Array(4 * e.width * e.height), width: e.width, height: e.height} : null;
+      const data = new Uint8Array(q.data);
+      if (q.clear) for (let i = 0; i < data.length; i += 4) if (data[i + 3] % 255) for (let c = 0; c < 3; c++) data[i + c] = Math.min(255, Math.round((data[i + c] * 255) / data[i + 3]));
+      return {data, width: q.w, height: q.h};
+    }
+    const film = e.localName === 'video' ? {src, at: Number(e.el?.p['data-at'] ?? 0), clear: true} : frameOf(src), file = fileOf(film?.src ?? src, page.dir);
+    if (/\.svg$/i.test(file)) return lacks('an SVG file as a texture');
+    const p = film ? moment(file, film.at, film.clear) : picture(file);
+    if (!p) throw new Error(`There is no picture at ${src.slice(0, 100)}`);
+    return p;
+  }
+  /** What WebGL has drawn on this canvas: {data, w, h}, from the top, `clear`: its colours are multiplied. */
+  seen() {
+    const {gl} = this[OWN], q = gl?.show();
+    return q && {...q, clear: gl.at.alpha && gl.at.premultipliedAlpha, solid: !gl.at.alpha};
+  }
   get duration() { return this.localName === 'video' ? media(fileOf(this.src, page.dir))?.seconds ?? NaN : lacks(`<${this.localName}>.duration`); }
   get videoWidth() { return this.localName === 'video' ? media(fileOf(this.src, page.dir))?.w ?? 0 : lacks(`<${this.localName}>.videoWidth`); }
   get videoHeight() { return this.localName === 'video' ? media(fileOf(this.src, page.dir))?.h ?? 0 : lacks(`<${this.localName}>.videoHeight`); }
   get currentTime() { return this.localName === 'video' ? Number(this.el?.p['data-at'] ?? 0) : lacks(`<${this.localName}>.currentTime`); }
-  getContext(kind) {
-    if (this.localName !== 'canvas' || this.el || kind !== '2d') lacks(`<${this.localName}>.getContext(${kind ? `'${kind}'` : ''})`);
-    return measurer();
+  get readyState() { return this.localName === 'video' ? 4 : lacks(`<${this.localName}>.readyState`); }
+  requestVideoFrameCallback(f) { return this[OWN].calls.push(f); }
+  cancelVideoFrameCallback() { this[OWN].calls = []; }
+  getContext(kind, wish) {
+    const e = this[OWN];
+    if (e.localName !== 'canvas' || !/^(2d|webgl2?|experimental-webgl)$/.test(kind)) lacks(`<${e.localName}>.getContext(${kind ? `'${kind}'` : ''})`);
+    if (kind === '2d') return e.gl ? null : (e.el ? lacks("<canvas>.getContext('2d')") : (e.flat ??= measurer()));
+    return e.flat ? null : (e.gl ??= webgl(e.me, wish, kind !== 'webgl2'));
   }
 }
 const DRAWN = new Set('svg g path rect circle ellipse line polyline polygon text tspan image use defs clipPath mask linearGradient radialGradient stop pattern filter symbol marker foreignObject textPath'.split(' '));
@@ -388,7 +433,7 @@ const beside = (e, by, list) => {
 const is = (n, e) => (n.node ? n.node[OWN] === e[OWN] : n.at !== undefined && keyOf(n) === e.key);
 /** What an element of a page has besides, and what cannot be done here. Anything else a film may keep in it. */
 const GUARD = {
-  get: (e, k) => (k in e ? Reflect.get(e, k, e) : typeof k === 'symbol' || /^[_$]|^(then|toJSON)$/.test(k) ? undefined : /^on[a-z]+$/.test(k) ? e.on[k] ?? null : lacks(`<${e.localName}>.${k}`)),
+  get: (e, k) => (k in e ? Reflect.get(e, k, e) : typeof k === 'symbol' || /^[_$]|^is(?!EqualNode|SameNode|ContentEditable|DefaultNamespace)[A-Z]|^(then|toJSON|depth|canvas|displayWidth|displayHeight)$/.test(k) ? undefined : /^on[a-z]+$/.test(k) ? e.on[k] ?? null : lacks(`<${e.localName}>.${k}`)),
   set(e, k, v) {
     if (k in e) {
       if (Reflect.set(e, k, v, e)) return true;
@@ -493,6 +538,23 @@ function where(e) {
     for (const k of [...b.kids, ...(b.out || [])]) reach(k);
     return [w, h];
   }};
+}
+/** matchMedia(): whether a question of a style sheet is answered with yes. */
+export const queried = (q) => answers(q.replace(/\(\s*(?:-webkit-)?(min-|max-)?(?:resolution|device-pixel-ratio)\s*:\s*([\d.]+)\s*(\w*)\s*\)/g, (_, how, v, unit) => {
+  const want = Number(v) / (unit === 'dpi' ? 96 : 1), is = page.scale ?? 1;
+  return (how === 'min-' ? is >= want : how === 'max-' ? is <= want : Math.abs(is - want) < 1e-6) ? '(min-width: 0px)' : '(max-width: 0px)';
+}), page.width, page.height);
+/** getComputedStyle(): what an element looks like in the end, as far as it is known here. */
+const FIRST = {overflow: 'visible', overflowX: 'visible', overflowY: 'visible', position: 'static', opacity: '1', visibility: 'visible', transform: 'none', float: 'none', zIndex: 'auto', pointerEvents: 'auto', direction: 'ltr', writingMode: 'horizontal-tb', objectFit: 'fill', cursor: 'auto', boxSizing: 'content-box'};
+export function computed(e) {
+  const read = (k) => {
+    const name = camel(String(k)), q = e[OWN].root ? null : where(e), {css = {}, s = {}, bd, pd} = q?.box ?? {}, v = css[name] ?? s[name];
+    if ((name === 'width' || name === 'height') && bd) return `${name === 'width' ? q.w - (css.boxSizing === 'border-box' ? 0 : bd[1] + bd[3] + pd[1] + pd[3]) : q.h - (css.boxSizing === 'border-box' ? 0 : bd[0] + bd[2] + pd[0] + pd[2])}px`;
+    if (name === 'display') return v ?? (e[OWN].root || q?.box ? 'block' : 'inline');
+    if (typeof v === 'number') return /^(opacity|zIndex|fontWeight|flexGrow|flexShrink|order|lineHeight)$/.test(name) ? String(v) : `${v}px`;
+    return v !== undefined && !/calc|%|em\b/.test(v) ? String(v) : FIRST[name] ?? lacks(`getComputedStyle().${name}`);
+  };
+  return new Proxy({}, {get: (_, k) => (typeof k === 'symbol' ? undefined : k === 'getPropertyValue' ? read : read(k))});
 }
 /** An element of a drawing as it is styled: [frame, element, its style]. */
 function drawn(e) {

@@ -442,8 +442,12 @@ export class Frame extends Boxes {
       const v = String(n.p.viewBox || '').split(/[\s,]+/).map(Number), w = len(n.p.width), h = len(n.p.height), r = v[2] > 0 && v[3] > 0 ? v[2] / v[3] : w > 0 && h > 0 ? w / h : undefined;
       return [w ?? (r ? undefined : 300), h ?? 150, r];
     }
+    if (n.t === 'canvas') {
+      const [w, h] = [len(n.p.width) ?? 300, len(n.p.height) ?? 150];
+      return [w, h, w / h || undefined];
+    }
     const q = this.pixels(n.p.src);
-    return q ? [q[0], q[1], q[0] / q[1]] : [n.t === 'video' || n.t === 'canvas' ? 300 : 0, n.t === 'video' || n.t === 'canvas' ? 150 : 0, undefined];
+    return q ? [q[0], q[1], q[0] / q[1]] : [n.t === 'video' ? 300 : 0, n.t === 'video' ? 150 : 0, undefined];
   }
   inverse(m) {
     return inv(m);
@@ -562,9 +566,11 @@ export class Frame extends Boxes {
   replaced(b, st) {
     const {n, css} = b, q = {...st, lay: undefined};
     if (n.t === 'svg') return this.svg({...n, p: {...n.p, style: css}}, q);
-    if (n.t !== 'img' && n.t !== 'video') return this.warn(`<${n.t}> is not drawn`);
-    const o = css.objectFit || 'fill', own = o === 'none' || o === 'scale-down' ? this.pixels(n.p.src) : null, small = own && (o === 'none' || (own[0] <= st.box.w && own[1] <= st.box.h));
-    this.picture(n.p.src, st.box, small ? 'own' : o === 'cover' ? 'xMidYMid slice' : o === 'fill' ? 'none' : 'xMidYMid meet', q, css.objectPosition ?? '50% 50%', n.t === 'video' ? Number(n.p['data-at'] || 0) : undefined, Number(n.p['data-clear'] || 0));
+    // a canvas on which nothing has been drawn is clear
+    const drawn = n.t === 'canvas' ? n.node?.seen() : null, src = drawn || n.p.src;
+    if (n.t === 'canvas' ? !drawn : n.t !== 'img' && n.t !== 'video') return n.t === 'canvas' ? undefined : this.warn(`<${n.t}> is not drawn`);
+    const o = css.objectFit || 'fill', own = o === 'none' || o === 'scale-down' ? (drawn ? [drawn.w, drawn.h] : this.pixels(src)) : null, small = own && (o === 'none' || (own[0] <= st.box.w && own[1] <= st.box.h));
+    this.picture(src, st.box, small ? 'own' : o === 'cover' ? 'xMidYMid slice' : o === 'fill' ? 'none' : 'xMidYMid meet', q, css.objectPosition ?? '50% 50%', n.t === 'video' ? Number(n.p['data-at'] || 0) : undefined, Number(n.p['data-clear'] || 0));
   }
 
   svg(n, st) {
@@ -1309,9 +1315,9 @@ export class Frame extends Boxes {
     const m = media(file);
     return m && m.w ? [m.w, m.h] : null;
   }
-  /** A picture file inside a box; `spot` says which part of it when it does not fit. */
+  /** A picture inside a box; `spot` says which part of it when it does not fit. `src`: a file, or what a canvas shows. */
   picture(src, b, mode, st, spot, at, clear) {
-    const size = this.pixels(src), file = this.fileOf(src);
+    const ready = typeof src === 'object' && src, size = ready ? [ready.w, ready.h] : this.pixels(src), file = ready ? 'canvas' : this.fileOf(src);
     if (!file) return;
     if (!size) return this.warn(`No picture at ${String(src).slice(0, 80)}`);
     const [w, h] = size, film = at === undefined ? null : media(file), i = film && film.times ? frameAt(film.times, at) : 0;
@@ -1328,7 +1334,7 @@ export class Frame extends Boxes {
       [px, py] = [x - b.x, y - b.y];
     }
     const m = mul(st.m, [sx, 0, 0, sy, b.x + px, b.y + py]);
-    if (vector(file)) {
+    if (!ready && vector(file)) {
       // its lines are drawn anew at every size; its names are its own
       const {n, moves} = drawing(file), {pass} = st, before = [this.ids, pass.clip];
       if (moves) this.warn(`${path.basename(file)} moves by itself: that is not drawn`);
@@ -1341,13 +1347,14 @@ export class Frame extends Boxes {
     }
     // reduced by whole steps first, so that a small copy of a large picture stays clean
     const hard = /^(pixelated|crisp-edges)$/.test(st.s?.imageRendering), k = hard ? 1 : Math.max(1, Math.floor(1 / Math.max(1e-6, scaleOf(m)))), key = `${file}*${k}*${film ? `${i}*${clear}` : ''}`;
-    let t = this.files.get(key);
+    let t = ready ? null : this.files.get(key);
     if (!t) {
       // kept to the end of the frame: it may be asked for again
       const log = this.log;
       this.log = [];
       let off = this.alloc(w, h), W = w, H = h;
-      if (film) this.steps.push(['video', w, h, off, file, i, +seekTo(film.times, i).toFixed(6), [film.plain && (clear === 2 || film.w >= 1280 || film.h >= 720) ? 'setparams=colorspace=bt709' : '', film.filter].filter(Boolean).join(','), clear && film.alpha ? 1 : 0, clear && film.alpha ? film.decoder : '']);
+      if (ready) this.steps.push(['raw', w, h, off, this.data(ready.data), ready.clear || ready.solid ? 1 : 0]);
+      else if (film) this.steps.push(['video', w, h, off, file, i, +seekTo(film.times, i).toFixed(6), [film.plain && (clear === 2 || film.w >= 1280 || film.h >= 720) ? 'setparams=colorspace=bt709' : '', film.filter].filter(Boolean).join(','), clear && film.alpha ? 1 : 0, clear && film.alpha ? film.decoder : '']);
       else this.steps.push(['load', w, h, off, file]);
       if (k > 1) {
         [W, H] = [Math.ceil(w / k), Math.ceil(h / k)];
@@ -1356,7 +1363,8 @@ export class Frame extends Boxes {
         off = to;
       }
       this.log = log;
-      this.files.set(key, (t = {off, W, H}));
+      t = {off, W, H};
+      if (!ready) this.files.set(key, t);
     }
     const {pass} = st, back = mul([1 / k, 0, 0, 1 / k, 0, 0], inv(mul([1, 0, 0, 1, -pass.ox, -pass.oy], m)));
     const x0 = Math.max(0, -px / sx), y0 = Math.max(0, -py / sy);
