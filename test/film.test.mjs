@@ -21,7 +21,7 @@ const small = async (trouble = '') => ({...(await bundle(`import React from 'rea
 export default {width: 320, height: 192, fps: 24, frames: 96, draw: (f) => { ${trouble}; return <svg width={320} height={192} viewBox="0 0 320 192"><rect width={320} height={192} fill="#203040" /><circle cx={20 + f * 3} cy={96} r={15} fill="#f80" /></svg>; }};`, HOME, 'small')), frames: 96, fps: 24});
 
 test('the example is found and becomes a film of the right length', async () => {
-  assert.deepEqual((await compositions({entry})).map((c) => [c.id, c.width, c.height, c.fps, c.durationInFrames]), [['Example', 1280, 720, 30, 90]]);
+  assert.deepEqual((await compositions({entry})).map((c) => [c.id, c.width, c.height, c.fps, c.durationInFrames]), [['Example', 1280, 720, 30, 90], ['Space', 1280, 720, 30, 90]]);
   const out = path.join(dir, 'example.mp4'), r = await film(studio, 'Example', out, {entry});
   assert.deepEqual([frames(out), r.w, r.h, r.warnings], [90, 1280, 720, []]);
 });

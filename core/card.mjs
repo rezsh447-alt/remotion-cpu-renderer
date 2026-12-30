@@ -57,7 +57,7 @@ export async function fetchLibrary() {
     fs.renameSync(part, path.join(HOME, name));
   }
 }
-/** What the last self-test has found: {card, use, why}, or null. */
+/** What the last self-test has found: {card: its name, or null when there was none, use, why}; null when there has been no test. */
 const VERDICT = path.join(BUILD, 'card.json');
 export const verdict = () => {
   try {

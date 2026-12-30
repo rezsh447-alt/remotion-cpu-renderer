@@ -23,9 +23,11 @@ export declare class Studio {
 }
 type Options = {entry?: string; publicDir?: string; inputProps?: Record<string, unknown>; envVariables?: Record<string, string>; scale?: number; width?: number; height?: number; fps?: number; durationInFrames?: number;
   /** What cannot be drawn here: auto = by the project's own Remotion when it has a browser, never = left out and reported, always = Remotion draws everything. */
-  browserHelp?: 'auto' | 'never' | 'always'; overwrite?: boolean; [option: string]: unknown};
+  browserHelp?: 'auto' | 'never' | 'always';
+  /** Who draws 3D scenes (WebGL): the graphics card when there is one that does it well, only it, or the processor. */
+  gpu?: 'auto' | 'on' | 'off'; overwrite?: boolean; [option: string]: unknown};
 type Composition = {id: string; width: number; height: number; fps: number; durationInFrames: number; props: Record<string, unknown>; defaultProps: Record<string, unknown>};
-type Made = {width: number; height: number; warnings: string[]; helped: null | {frames: number; why: string[]}};
+type Made = {width: number; height: number; warnings: string[]; helped: null | {frames: number; why: string[]}; /** Who has drawn 3D scenes: the name of a graphics card, "the processor". */ by?: string[]};
 export declare function compositions(options?: Options): Promise<Composition[]>;
 export declare function composition(id: string, options?: Options): Promise<Composition>;
 export declare function film(studio: Studio, id: string, out?: string | null, options?: Options & {sound?: string; piece?: number; progress?: (done: number, all: number) => void}): Promise<{file: string; codec: string; frames: number; length: number; warnings: string[]; helped: null | {frames: number; why: string[]}; [more: string]: unknown}>;

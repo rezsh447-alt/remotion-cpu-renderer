@@ -1,6 +1,6 @@
 //! The lists of core/gl.mjs on a graphics card, by way of EGL and OpenGL ES 3: of the system, or of the ANGLE that lies beside every Chrome (it turns
 //! them into Direct3D, Metal or Vulkan).
-use crate::{Args, Fault, half1, meet, os, pixel, unpack};
+use crate::{Args, Fault, half1, os, pixel, unpack};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::hash::{Hash, Hasher};
@@ -10,11 +10,11 @@ type P = *mut c_void;
 macro_rules! table { ($what:ident $($name:ident($($t:ty),*) $(-> $r:ty)?;)*) => { #[allow(non_snake_case)] struct $what { $($name: unsafe extern "system" fn($($t),*) $(-> $r)?,)* }
 impl $what { fn load(find: &dyn Fn(&str) -> usize) -> Result<$what, String> { Ok($what { $($name: match find(stringify!($name)) { 0 => return Err(format!("there is no {}", stringify!($name))), f => unsafe { std::mem::transmute::<usize, unsafe extern "system" fn($($t),*) $(-> $r)?>(f) } },)* }) } } } }
 table! { Egl
-    eglGetProcAddress(*const c_char) -> P; eglQueryString(P, i32) -> *const c_char; eglGetDisplay(P) -> P; eglInitialize(P, *mut i32, *mut i32) -> u32; eglTerminate(P) -> u32; eglBindAPI(u32) -> u32; eglGetError() -> i32;
+    eglGetProcAddress(*const c_char) -> P; eglQueryString(P, i32) -> *const c_char; eglGetDisplay(P) -> P; eglInitialize(P, *mut i32, *mut i32) -> u32; eglBindAPI(u32) -> u32; eglGetError() -> i32;
     eglChooseConfig(P, *const i32, *mut P, i32, *mut i32) -> u32; eglCreateContext(P, P, P, *const i32) -> P; eglDestroyContext(P, P) -> u32; eglCreatePbufferSurface(P, P, *const i32) -> P; eglMakeCurrent(P, P, P, P) -> u32;
 }
 table! { Gl
-    glGetError() -> u32; glGetString(u32) -> *const c_char; glGetIntegerv(u32, *mut i32); glEnable(u32); glDisable(u32); glPixelStorei(u32, i32); glFinish();
+    glGetError() -> u32; glGetString(u32) -> *const c_char; glEnable(u32); glDisable(u32); glPixelStorei(u32, i32);
     glGenTextures(i32, *mut u32); glDeleteTextures(i32, *const u32); glBindTexture(u32, u32); glActiveTexture(u32); glTexParameteri(u32, u32, i32); glGenerateMipmap(u32);
     glTexStorage2D(u32, i32, u32, i32, i32); glTexStorage3D(u32, i32, u32, i32, i32, i32); glTexSubImage2D(u32, i32, i32, i32, i32, i32, u32, u32, *const u8); glTexSubImage3D(u32, i32, i32, i32, i32, i32, i32, i32, u32, u32, *const u8);
     glCopyTexSubImage2D(u32, i32, i32, i32, i32, i32, i32, i32); glCopyTexSubImage3D(u32, i32, i32, i32, i32, i32, i32, i32, i32);

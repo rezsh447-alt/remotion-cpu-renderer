@@ -154,6 +154,7 @@ export function differ(a, b) {
   }
   return {mean: sum / (a.length * 0.75), far: (400 * far) / a.length};
 }
+const told = (e) => [e.message, e.cause?.message].filter(Boolean).join(': ');
 async function save(file, data) {
   const rows = Buffer.alloc(H * (W * 3 + 1));
   for (let y = 0, o = 0; y < H; y++) for (let x = 0, i = y * W * 4; ++o && x < W; x++, i += 4, o += 2) [rows[o], rows[o + 1], rows[o + 2]] = [data[i], data[i + 1], data[i + 2]];
@@ -165,11 +166,11 @@ export async function selftest(say, {dir, film} = {}) {
   say(`Processor:      ${os.cpus()[0]?.model.trim() ?? 'unknown'}, ${os.availableParallelism()} threads, ${Math.round(os.totalmem() / 2 ** 30)} GB of memory`);
   if (wanting() && process.platform !== 'linux') {
     say("Fetching Google's graphics library, about 3 MB, this one time ...");
-    await fetchLibrary().catch((e) => say(`! It did not come: ${e.message}`));
+    await fetchLibrary().catch((e) => say(`! It did not come: ${told(e)}`));
   }
   let card = graphics();
   // where the system has no way of its own
-  if (!card.name && process.platform === 'linux' && wanting() && fs.existsSync('/dev/dri')) await fetchLibrary().catch((e) => say(`! Google's graphics library did not come: ${e.message}`));
+  if (!card.name && process.platform === 'linux' && wanting() && fs.existsSync('/dev/dri')) await fetchLibrary().catch((e) => say(`! Google's graphics library did not come: ${told(e)}`));
   say(`Graphics card:  ${card.name ?? 'none that can be used'}`);
   if (!card.name) say(`                (${card.why})`);
   say(`\nA scene of ${COUNT} bodies with ${((COUNT * 160 * 20 * 2) / 1e6).toFixed(1)} million triangles, ${W}x${H}:`);
@@ -179,7 +180,7 @@ export async function selftest(say, {dir, film} = {}) {
   fs.mkdirSync(dir, {recursive: true});
   await save(path.join(dir, 'processor.png'), soft.data);
   const end = (use, why) => {
-    if (card.name) judge({card: card.name, use, why});
+    judge({card: card.name ?? null, use, why});
     say(`\nResult: ${use === 'on' ? 'the graphics card' : 'the processor'} is used from now on: ${why}`);
     return {use, why, soft, hard, card: card.name ?? null};
   };

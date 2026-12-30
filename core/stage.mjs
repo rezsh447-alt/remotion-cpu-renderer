@@ -60,10 +60,12 @@ export function graphics() {
 }
 function drawer() {
   if (who) return who;
-  if (wanted !== 'off') {
-    const card = graphics(), v = verdict();
+  const v = wanted === 'auto' ? verdict() : null;
+  // the self-test has found none: it is not looked for in each thread again
+  if (wanted !== 'off' && !(v && v.card === null)) {
+    const card = graphics();
     // the self-test has found the processor to be better
-    if (card.name && !(wanted === 'auto' && v?.use === 'off' && v.card === card.name)) return (who = card);
+    if (card.name && !(v?.use === 'off' && v.card === card.name)) return (who = card);
     if (wanted === 'on') throw Object.assign(new Error(`No graphics card can be used: ${card.why}`), {film: true});
   }
   return (who = processor());

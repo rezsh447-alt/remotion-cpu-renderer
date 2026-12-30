@@ -65,8 +65,13 @@ async function lock(dir, studio) {
 }
 /** Old programs, and pieces of renders that nobody took up again for three days, only take room on the disk. */
 function tidy(days = 3) {
-  for (const d of ['programs', 'pieces', 'media'].map((n) => path.join(CACHE, n)).filter((d) => fs.existsSync(d))) {
-    for (const f of fs.readdirSync(d).map((n) => path.join(d, n))) if (Date.now() - fs.statSync(f).mtimeMs > days * 864e5) fs.rmSync(f, {recursive: true, force: true});
+  for (const [n, long] of [['programs', days], ['pieces', days], ['media', days], ['shaders', 60]]) {
+    const d = path.join(CACHE, n);
+    if (fs.existsSync(d)) for (const f of fs.readdirSync(d).map((n) => path.join(d, n))) try {
+      if (Date.now() - fs.statSync(f).mtimeMs > long * 864e5) fs.rmSync(f, {recursive: true, force: true});
+    } catch {
+      // in use, or another process has been faster
+    }
   }
 }
 /** Every frame there, evenly spaced, the joints of the pieces included. */
