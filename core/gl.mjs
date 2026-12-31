@@ -144,6 +144,23 @@ const LIMITS = {MAX_TEXTURE_SIZE: 16384, MAX_CUBE_MAP_TEXTURE_SIZE: 16384, MAX_3
   MAX_VARYING_VECTORS: 31, MAX_VARYING_COMPONENTS: 124, MAX_SAMPLES: 4, SUBPIXEL_BITS: 8, MAX_DRAW_BUFFERS: 8, MAX_COLOR_ATTACHMENTS: 8, MAX_RENDERBUFFER_SIZE: 16384, MAX_UNIFORM_BUFFER_BINDINGS: 72, MAX_UNIFORM_BLOCK_SIZE: 65536, UNIFORM_BUFFER_OFFSET_ALIGNMENT: 256, MAX_VERTEX_UNIFORM_BLOCKS: 14, MAX_FRAGMENT_UNIFORM_BLOCKS: 14, MAX_COMBINED_UNIFORM_BLOCKS: 28, MAX_ELEMENT_INDEX: 1073741823, MAX_ELEMENTS_INDICES: 1048576, MAX_ELEMENTS_VERTICES: 1048576, MAX_TEXTURE_LOD_BIAS: 16,
   VERSION: 'WebGL 2.0 (OpenGL ES 3.0 Chromium)', SHADING_LANGUAGE_VERSION: 'WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)', VENDOR: 'WebKit', RENDERER: 'WebKit WebGL', IMPLEMENTATION_COLOR_READ_FORMAT: 0x1908, IMPLEMENTATION_COLOR_READ_TYPE: 0x1401, RED_BITS: 8, GREEN_BITS: 8, BLUE_BITS: 8, ALPHA_BITS: 8, DEPTH_BITS: 24, STENCIL_BITS: 8};
 const EXTENSIONS = {EXT_color_buffer_float: {}, EXT_color_buffer_half_float: {RGBA16F_EXT: 0x881a, RGB16F_EXT: 0x881b}, EXT_float_blend: {}, OES_texture_float_linear: {}, EXT_texture_filter_anisotropic: {TEXTURE_MAX_ANISOTROPY_EXT: 0x84fe, MAX_TEXTURE_MAX_ANISOTROPY_EXT: 0x84ff}, WEBGL_debug_renderer_info: {UNMASKED_VENDOR_WEBGL: 0x9245, UNMASKED_RENDERER_WEBGL: 0x9246}, WEBGL_lose_context: {}};
+/** Compressed textures, format by format: [extension, name, number, width, height and bytes of a block, what it is unpacked to: 4 bytes, one, two or four half floats, whether its
+ *  colours are those of a screen]. */
+const PACKED = [
+  ...['RGB_S3TC_DXT1', 'RGBA_S3TC_DXT1', 'RGBA_S3TC_DXT3', 'RGBA_S3TC_DXT5'].map((n, i) => ['WEBGL_compressed_texture_s3tc', `COMPRESSED_${n}_EXT`, 0x83f0 + i, 4, 4, i > 1 ? 16 : 8, 0]),
+  ...['SRGB_S3TC_DXT1', 'SRGB_ALPHA_S3TC_DXT1', 'SRGB_ALPHA_S3TC_DXT3', 'SRGB_ALPHA_S3TC_DXT5'].map((n, i) => ['WEBGL_compressed_texture_s3tc_srgb', `COMPRESSED_${n}_EXT`, 0x8c4c + i, 4, 4, i > 1 ? 16 : 8, 0, true]),
+  ...['RED_RGTC1', 'SIGNED_RED_RGTC1', 'RED_GREEN_RGTC2', 'SIGNED_RED_GREEN_RGTC2'].map((n, i) => ['EXT_texture_compression_rgtc', `COMPRESSED_${n}_EXT`, 0x8dbb + i, 4, 4, i > 1 ? 16 : 8, i > 1 ? 2 : 1]),
+  ...['RGBA_BPTC_UNORM', 'SRGB_ALPHA_BPTC_UNORM', 'RGB_BPTC_SIGNED_FLOAT', 'RGB_BPTC_UNSIGNED_FLOAT'].map((n, i) => ['EXT_texture_compression_bptc', `COMPRESSED_${n}_EXT`, 0x8e8c + i, 4, 4, 16, i > 1 ? 4 : 0, i === 1]),
+  ['WEBGL_compressed_texture_etc1', 'COMPRESSED_RGB_ETC1_WEBGL', 0x8d64, 4, 4, 8, 0],
+  ...['R11_EAC', 'SIGNED_R11_EAC', 'RG11_EAC', 'SIGNED_RG11_EAC', 'RGB8_ETC2', 'SRGB8_ETC2', 'RGB8_PUNCHTHROUGH_ALPHA1_ETC2', 'SRGB8_PUNCHTHROUGH_ALPHA1_ETC2', 'RGBA8_ETC2_EAC', 'SRGB8_ALPHA8_ETC2_EAC'].map((n, i) => ['WEBGL_compressed_texture_etc', `COMPRESSED_${n}`, 0x9270 + i, 4, 4, /RG11|RGBA8|ALPHA8/.test(n) ? 16 : 8, i > 3 ? 0 : i > 1 ? 2 : 1, i > 3 && i % 2 === 1]),
+  ...['4x4', '5x4', '5x5', '6x5', '6x6', '8x5', '8x6', '8x8', '10x5', '10x6', '10x8', '10x10', '12x10', '12x12'].flatMap((n, i) => [['RGBA', 0x93b0], ['SRGB8_ALPHA8', 0x93d0]].map(([k, at], srgb) => ['WEBGL_compressed_texture_astc', `COMPRESSED_${k}_ASTC_${n}_KHR`, at + i, ...n.split('x').map(Number), 16, 0, !!srgb])),
+];
+const packed = new Map();
+for (const [ext, name, format, w, h, bytes, sides, srgb] of PACKED) {
+  (EXTENSIONS[ext] ??= {})[name] = format;
+  packed.set(format, {ext, w, h, bytes, each: [4, 2, 4, 0, 8][sides], inner: [srgb ? GL.SRGB8_ALPHA8 : GL.RGBA8, GL.R16F, GL.RG16F, 0, GL.RGBA16F][sides], format: [GL.RGBA, GL.RED, GL.RG, 0, GL.RGBA][sides], type: sides ? GL.HALF_FLOAT : GL.UNSIGNED_BYTE});
+}
+EXTENSIONS.WEBGL_compressed_texture_astc.getSupportedProfiles = () => ['ldr'];
 /** What the first WebGL has as extensions. */
 const OLD = {
   ANGLE_instanced_arrays: (g) => ({VERTEX_ATTRIB_ARRAY_DIVISOR_ANGLE: 0x88fe, drawArraysInstancedANGLE: (...a) => g.drawArraysInstanced(...a), drawElementsInstancedANGLE: (...a) => g.drawElementsInstanced(...a), vertexAttribDivisorANGLE: (...a) => g.vertexAttribDivisor(...a)}),
@@ -162,7 +179,7 @@ export class Context {
     this.old = old;
     Object.defineProperty(this, 'canvas', {value: canvas, enumerable: true});
     this.at = {alpha: true, antialias: true, depth: true, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer: false, powerPreference: 'default', failIfMajorPerformanceCaveat: false, desynchronized: false, xrCompatible: false, ...Object.fromEntries(Object.entries(wish || {}).filter(([, v]) => v !== undefined))};
-    Object.assign(this, {native, pixels, lack, ids: 0, list: new Int32Array(LEAST), n: 0, blobs: [], heavy: 0, me: native.open()});
+    Object.assign(this, {native, pixels, lack, ids: 0, asked: new Set(), list: new Int32Array(LEAST), n: 0, blobs: [], heavy: 0, me: native.open()});
     this.real = new Float32Array(this.list.buffer);
     this.state = {on: new Set([GL.DITHER]), unit: 0, units: Array.from({length: 64}, () => ({})), program: null, buffers: new Map(), blocks: [], vao: null, draw: null, read: null, box: null, scissor: null, clear: [0, 0, 0, 0], depth: 1, stencil: 0, colors: 15, depthMask: true, depthFunc: GL.LESS, near: 0, far: 1, front: GL.CCW, cull: GL.BACK, eq: [GL.FUNC_ADD, GL.FUNC_ADD], how: [GL.ONE, GL.ZERO, GL.ONE, GL.ZERO], tint: [0, 0, 0, 0], offset: [0, 0], sides: [face(GL.FRONT), face(GL.BACK)], store: {[GL.UNPACK_ALIGNMENT]: 4, [GL.PACK_ALIGNMENT]: 4}, line: 1, fixed: Array.from({length: 16}, () => [0, 0, 0, 1]), renderbuffer: null};
     this.plain = this.createVertexArray();
@@ -281,6 +298,7 @@ export class Context {
   getSupportedExtensions() { return Object.keys(this.old ? {...EXTENSIONS, ...OLD} : EXTENSIONS); }
   getExtension(name) {
     if (name === 'WEBGL_lose_context') return {loseContext: () => this.close(), restoreContext() {}};
+    this.asked.add(name);
     return EXTENSIONS[name] ?? (this.old ? OLD[name]?.(this) : null) ?? null;
   }
   getShaderPrecisionFormat(_, p) { return p === GL.LOW_INT || p === GL.MEDIUM_INT || p === GL.HIGH_INT ? {rangeMin: 31, rangeMax: 30, precision: 0} : {rangeMin: 127, rangeMax: 127, precision: 23}; }
@@ -295,7 +313,7 @@ export class Context {
       case GL.MAX_VIEWPORT_DIMS: return new Int32Array([16384, 16384]);
       case GL.ALIASED_LINE_WIDTH_RANGE: return new Float32Array([1, 1]);
       case GL.ALIASED_POINT_SIZE_RANGE: return new Float32Array([1, 1024]);
-      case GL.COMPRESSED_TEXTURE_FORMATS: return new Uint32Array(0);
+      case GL.COMPRESSED_TEXTURE_FORMATS: return Uint32Array.from([...packed].filter(([, q]) => this.asked.has(q.ext)), ([f]) => f);
       case GL.SAMPLES: return (s.draw ? [...s.draw.at.values()][0]?.thing.samples : this.at.antialias ? 4 : 0) || 0;
       case GL.SAMPLE_BUFFERS: return +(this.at.antialias && !s.draw);
       case GL.CURRENT_PROGRAM: return s.program;
@@ -466,6 +484,8 @@ export class Context {
   getTexParameter(t, p) { return this.pic(t)[0].set[p] ?? (p === GL.TEXTURE_IMMUTABLE_FORMAT ? this.pic(t)[0].fixed : null); }
   /** Room for a picture with all its levels. */
   room_(x, inner, w, h, d, levels, fixed) {
+    // compressed textures lie there unpacked
+    inner = packed.get(inner)?.inner ?? inner;
     Object.assign(x, {dim: x.kind, inner, w, h, d, levels, fixed, full: fixed ? levels : 1, samples: 0});
     this.emit(IMAGE, x.id, x.kind, inner, w, h, d, levels, 0, 0);
     this.stir(x);
@@ -478,7 +498,7 @@ export class Context {
   bring(x, level, side, X, Y, Z, w, h, d, format, type, from, at) {
     const {store: s} = this.state;
     let data = from, flip = +!!s[GL.UNPACK_FLIP_Y_WEBGL], times = +!!s[GL.UNPACK_PREMULTIPLY_ALPHA_WEBGL], row = s[GL.UNPACK_ROW_LENGTH] || 0, high = s[GL.UNPACK_IMAGE_HEIGHT] || 0, skip = [s[GL.UNPACK_SKIP_PIXELS] || 0, s[GL.UNPACK_SKIP_ROWS] || 0, s[GL.UNPACK_SKIP_IMAGES] || 0], align = s[GL.UNPACK_ALIGNMENT], one = 0;
-    if (typeof data === 'number') return this.lack('pixels from a buffer');
+    if (typeof data === 'number') data = this.within(GL.PIXEL_UNPACK_BUFFER, data);
     if (data && !ArrayBuffer.isView(data)) {
       const p = this.pixels(data);
       if (!p) return undefined;
@@ -521,10 +541,37 @@ export class Context {
     else this.bring(x, level, side, X, Y, 0, a[0], a[1], 1, a[2], a[3], a[4], a[5]);
   }
   texSubImage3D(t, level, X, Y, Z, w, h, d, format, type, data, at) { this.bring(this.pic(t)[0], level, 0, X, Y, Z, w, h, d, format, type, data, at); }
-  compressedTexImage2D() { this.lack('compressed textures'); }
-  compressedTexImage3D() { this.lack('compressed textures'); }
-  compressedTexSubImage2D() { this.lack('compressed textures'); }
-  compressedTexSubImage3D() { this.lack('compressed textures'); }
+  /** What lies in a buffer from a place on, as an array. */
+  within(t, at, n = this.bound(t).size - at) {
+    const out = new Uint8Array(n);
+    this.getBufferSubData(t, at, out);
+    return out;
+  }
+  /** Blocks of a compressed texture on their way: `a` is [data, where it begins, how much of it], or [how many bytes, where they lie in a buffer]. */
+  unpack(x, level, side, X, Y, Z, w, h, d, format, [data, at = 0, n = 0]) {
+    const q = packed.get(format);
+    if (!q || !w || !h) return;
+    const from = typeof data === 'number' ? this.within(GL.PIXEL_UNPACK_BUFFER, at, data) : at || n ? cut(data, at, n) : data, bytes = new Uint8Array(from.buffer, from.byteOffset, from.byteLength);
+    if (bytes.length < Math.ceil(w / q.w) * Math.ceil(h / q.h) * d * q.bytes) return;
+    const out = new Uint8Array(w * h * d * q.each);
+    this.native.blocks(format, w, h, d, bytes, out);
+    this.emit(UPLOAD, x.id, level, X, Y, x.kind === 1 ? side : Z, w, h, d, q.format, q.type, 0, 0, 0, 0, 0, 1, 0, 0, 0, this.blob(out));
+  }
+  compressedTexImage2D(t, level, inner, w, h, _, ...a) {
+    const [x, side] = this.pic(t);
+    this.whole(x, level, packed.get(inner)?.inner ?? inner, w, h, 1);
+    this.unpack(x, level, side, 0, 0, 0, w, h, 1, inner, a);
+  }
+  compressedTexImage3D(t, level, inner, w, h, d, _, ...a) {
+    const [x] = this.pic(t);
+    this.whole(x, level, packed.get(inner)?.inner ?? inner, w, h, d);
+    this.unpack(x, level, 0, 0, 0, 0, w, h, d, inner, a);
+  }
+  compressedTexSubImage2D(t, level, X, Y, w, h, format, ...a) {
+    const [x, side] = this.pic(t);
+    this.unpack(x, level, side, X, Y, 0, w, h, 1, format, a);
+  }
+  compressedTexSubImage3D(t, level, X, Y, Z, w, h, d, format, ...a) { this.unpack(this.pic(t)[0], level, 0, X, Y, Z, w, h, d, format, a); }
   generateMipmap(t) {
     const [x] = this.pic(t);
     if (x.dim < 0) return;

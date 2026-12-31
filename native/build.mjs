@@ -82,7 +82,7 @@ function common(chain) {
     fs.renameSync(part, file);
   });
 }
-const glFile = () => path.join(BUILD, `gl-${hash(source('gl.rs'), source('card.rs'), source('worker.rs'), SHADE)}.node`);
+const glFile = () => path.join(BUILD, `gl-${hash(source('gl.rs'), source('card.rs'), source('worker.rs'), source('blocks.rs'), SHADE)}.node`);
 /** The file with the toolchain that could make it. */
 const chainFile = (file) => file.replace(/node$/, 'json');
 function buildGl(say) {

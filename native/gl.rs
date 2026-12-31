@@ -12,6 +12,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+mod blocks;
 mod card;
 #[path = "worker.rs"]
 #[allow(dead_code)]
@@ -2812,7 +2813,7 @@ enum Context {
     Card(Box<card::Card>),
 }
 static CONTEXTS: Mutex<Vec<Option<Arc<Mutex<Context>>>>> = Mutex::new(Vec::new());
-const CALLS: [&str; 11] = ["open", "run", "show", "read", "peek", "shut", "lib", "card", "paint", "waited", "cores"];
+const CALLS: [&str; 12] = ["blocks", "open", "run", "show", "read", "peek", "shut", "lib", "card", "paint", "waited", "cores"];
 unsafe extern "C" fn call(env: V, info: V) -> V {
     unsafe {
         let n = node();
@@ -2938,6 +2939,11 @@ unsafe fn act(env: V, which: usize, args: &[V; 12]) -> Result<V, String> {
                 let mut v = std::ptr::null_mut();
                 (n.create_string_utf8)(env, s.as_ptr() as *const c_char, s.len(), &mut v);
                 v
+            }
+            // a compressed texture: its format, width, height and depth, its blocks, and room for the pixels
+            "blocks" => {
+                blocks::decode(num(0) as u32, num(1) as usize, num(2) as usize, num(3) as usize, data(args[4]), data(args[5]), half1, crew)?;
+                none
             }
             // a canvas: what is to be drawn, its data, and room for the picture
             "paint" => {

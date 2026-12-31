@@ -56,7 +56,7 @@ export function graphics() {
       throw e;
     }
   });
-  return {name, card: true, open: watch(() => g.open(1)), run: watch(g.run), show: watch(g.show), read: watch(g.read), peek: watch(g.peek), shut: g.shut};
+  return {name, card: true, open: watch(() => g.open(1)), run: watch(g.run), show: watch(g.show), read: watch(g.read), peek: watch(g.peek), blocks: aside(g.blocks), shut: g.shut};
 }
 function drawer() {
   if (who) return who;
@@ -73,7 +73,7 @@ function drawer() {
 /** The processor. */
 export function processor() {
   const g = aside(gl)();
-  return {name: PROCESSOR, card: false, open: () => g.open(0), run: aside(g.run), show: aside(g.show), read: aside(g.read), peek: aside(g.peek), shut: g.shut, lib: (rust) => g.shader(rust, SHADERS)};
+  return {name: PROCESSOR, card: false, open: () => g.open(0), run: aside(g.run), show: aside(g.show), read: aside(g.read), peek: aside(g.peek), blocks: aside(g.blocks), shut: g.shut, lib: (rust) => g.shader(rust, SHADERS)};
 }
 
 /* ------------------------------------------------------------------------------------------------------------ the contexts */
