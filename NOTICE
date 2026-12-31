@@ -6,5 +6,8 @@ native/worker.rs and core/raster.mjs started from Madar's tile rasterizer (ocean
 coverage replaces its fixed sampling, the drawing was rewritten in Rust for the processor, and gradients, clips, layers, masks,
 blend modes, filters, images, text, NV12 output and a persistent process were added.
 
+native/blocks.rs: the tables of BPTC (which pixels belong together, where the numbers lie in a block) were taken from the crates bcdec_rs (MIT) and
+texture2ddecoder (MIT or Apache-2.0); the rest was written for this product.
+
 Remotion (https://www.remotion.dev) is not part of this product: it is used from the project that is rendered, under its own
 license. This product is not made or endorsed by Remotion.

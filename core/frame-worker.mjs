@@ -6,7 +6,7 @@ import {setPage} from './dom.mjs';
 import {asked, forget} from './react.mjs';
 import {forgetRemote, Waiting} from './remote.mjs';
 import {settle} from './settle.mjs';
-import {choose, clear, drawnBy, fallen, lacking} from './stage.mjs';
+import {choose, clear, drawnBy, fallen, lacking, risky} from './stage.mjs';
 import {Frame} from './svg.mjs';
 
 const programs = new Map(), none = [];
@@ -78,7 +78,11 @@ parentPort.on('message', (m) => {
   line = line.then(async () => {
     try {
       if (m.begin) await begin(m.begin);
-      const r = await draw(m);
+      const r = await draw(m).catch(async (e) => {
+        if (!now || !risky()) throw e;
+        await begin({...now.job, gpu: 'off'});
+        return draw(m);
+      });
       parentPort.postMessage(r, r.blob ? [r.blob.buffer] : []);
     } catch (e) {
       parentPort.postMessage({id: m.id, error: e.stack || String(e)});

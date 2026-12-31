@@ -37,6 +37,8 @@ export function fallen() {
   [fault, who] = [null, processor()];
   return why;
 }
+/** Whether what went wrong in this film may go well without the graphics card: three draws less with WebGL than with WebGPU, for one. */
+export const risky = () => wanted === 'auto' && used !== null && used !== PROCESSOR;
 /** Who has drawn the 3D scenes of this film: a name, or null when there were none. */
 export const drawnBy = () => used;
 /** The graphics card: {name, ...} or {why} when there is none that can be used. */

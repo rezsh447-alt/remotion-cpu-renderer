@@ -4,7 +4,7 @@ Renders [Remotion](https://www.remotion.dev) compositions on the processor, **wi
 page out and draws it itself, 3D scenes included, mixes the sound and hands both to FFmpeg. No Chrome, and no graphics card needed. The
 commands, the options and the kinds of files are those of `npx remotion render`.
 
-What it cannot draw (2D canvas, Lottie ...) it leaves to the Remotion of your own project, frame by frame, so a film comes out
+What it cannot draw (Lottie, columns ...) it leaves to the Remotion of your own project, frame by frame, so a film comes out
 whole. Unofficial, not made or endorsed by Remotion.
 
 ## How fast
@@ -104,7 +104,11 @@ the same streams, sizes, lengths and tags. Three things differ on purpose:
 - **HTML**: blocks, flex, grid, text with inline elements, justified and balanced lines, line clamps, lists, backgrounds, borders,
   shadows, `clip-path`, masks, `filter`, `backdrop-filter`, blending, 2D and 3D transforms.
 - **3D**: WebGL 1 and 2 with GLSL shaders, `@remotion/three`, React Three Fiber, drei: lights, shadows, glass, bloom, instances, models (GLB),
-  environments (HDR), videos and pictures as textures, 3D text.
+  environments (HDR), 3D text. Textures can be pictures, videos, SVG files, 2D canvases, and packed ones: KTX2 (Basis), DDS, S3TC, RGTC, BPTC, ETC, EAC, ASTC.
+- **WebGPU**: `navigator.gpu` with WGSL: drawing, compute, storage buffers and pictures; three's `WebGPURenderer` with node materials (TSL), its compute
+  shaders and its post-processing. The processor draws it. With a graphics card three is told that there is no WebGPU and draws the same with WebGL 2,
+  on the card; what does not work that way (compute shaders, mostly) the processor draws after all.
+- **2D `<canvas>`**: paths, text, gradients, patterns, shadows, filters, blending, `getImageData()`, `OffscreenCanvas`, on the page and as a texture.
 - **Style sheets**: imported `.css` files, `<style>`, class names, variables, media queries, layers; Tailwind 3 and 4 through your own package.
 - **Text**: `@font-face`, `FontFace`, `@fontsource`, fonts of the computer; variable fonts; left to right and right to left; decorations as Chrome draws them.
 - **React**: state, effects, refs, context, class components, Suspense, `lazy`, error boundaries, portals, `delayRender()`, and measuring
@@ -115,7 +119,7 @@ the same streams, sizes, lengths and tags. Three things differ on purpose:
 
 ## What Remotion draws for it
 
-2D `<canvas>` (also as a texture), WebGPU, transform feedback, compressed and SVG textures, Skia, Lottie, GIFs that move, columns, floats, vertical writing, and
+Transform feedback in WebGL; in WebGPU `f16`, subgroups, cube arrays, occlusion queries, `sample_index` and dual-source blending; Skia, Lottie, GIFs that move, columns, floats, vertical writing, and
 whatever else asks for a real page. For that `@remotion/bundler`, `@remotion/renderer` and Remotion's browser have to be in your project already
 (they are, if `npx remotion render` works); nothing is downloaded. The renderer says which frames those are and why. If there is no browser,
 or with `--browser-help=never`, it leaves such things out and reports each with the frame where it was first met: read those lines.

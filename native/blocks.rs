@@ -1,11 +1,6 @@
 //! Compressed textures: every block of S3TC, RGTC, BPTC, ETC and ASTC becomes plain pixels, so that whoever draws knows only those.
 
-/// What a kind of block turns into: four bytes for each pixel, or one, two or four half floats.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Out {
-    Bytes,
-    Half(usize),
-}
+/// The kinds of blocks. They turn into four bytes for each pixel, or into one, two or four half floats.
 #[derive(Clone, Copy)]
 enum Kind {
     Bc1 { clear: bool },

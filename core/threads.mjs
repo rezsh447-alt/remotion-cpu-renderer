@@ -3,6 +3,12 @@ import {Worker} from 'node:worker_threads';
 
 const CODE = new URL('./frame-worker.mjs', import.meta.url), LIMITS = {maxOldGenerationSizeMb: 768, maxYoungGenerationSizeMb: 48};
 
+/** The same job, drawn by the processor alone. */
+const plain = (begin) => {
+  begin.lost = (begin.lost ?? 0) + 1;
+  return (begin.plain ??= {...begin, lost: 0, gpu: 'off'});
+};
+
 export class Threads {
   constructor(count) {
     this.count = count;
@@ -47,6 +53,8 @@ export class Threads {
       // one frame in work and one at hand
       if (!w || w.jobs.size > 1) return;
       const job = this.waiting.shift(), room = this.rooms.pop();
+      // with a graphics card it has gone wrong more than once: the rest does without
+      if (job.begin.lost > 1) job.begin = plain(job.begin);
       w.jobs.set(job.id, job);
       w.postMessage({id: job.id, room, begin: w.knows === job.begin ? null : job.begin, ...job.message}, room ? [room] : []);
       w.knows = job.begin;
@@ -69,7 +77,10 @@ export class Threads {
     const lost = (e) => {
       if (!this.all.delete(w)) return;
       for (const job of [...w.jobs.values()].reverse()) {
-        if (job.tries++ < 1) this.waiting.unshift(job);
+        if (job.tries++ < 1) {
+          if (job.begin.gpu === 'auto') job.begin = plain(job.begin);
+          this.waiting.unshift(job);
+        }
         else job.reject(new Error(`Frame ${job.message.frame}: its thread stopped twice (${e.message})`));
       }
       this.feed();
