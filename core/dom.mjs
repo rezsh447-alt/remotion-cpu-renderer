@@ -1,15 +1,15 @@
 /** Elements for a film's code: what a ref holds, and what document.createElement() gives. They can be measured, changed and put together.
  *  Whatever else a real page could do says that it needs a browser. */
+import {CanvasRenderingContext2D, filed, ImageBitmapRenderingContext, raster, vector} from './canvas.mjs';
 import {find, media as answers} from './css.mjs';
 import {flatten, ID, Poly, polyLength} from './geom.mjs';
 import {covered} from './space.mjs';
-import {parseHtml, styleOf} from './markup.mjs';
+import {parseHtml, styleOf, written} from './markup.mjs';
 import {fileOf, media} from './media.mjs';
 import {arrive, PLACE} from './remote.mjs';
-import {moment, picture, webgl} from './stage.mjs';
+import {ImageBitmap, ImageData, moment, picture, webgl} from './stage.mjs';
 import {Frame} from './svg.mjs';
-import {layout, tune} from './text.mjs';
-import {len, longhands} from './values.mjs';
+import {layout} from './text.mjs';
 
 /** What the last frame asked for and only a browser can do. */
 export const asked = new Set();
@@ -56,7 +56,7 @@ const standIn = (n) => {
 };
 /** The document of the film that is running, for `ownerDocument`. */
 export const world = {document: null};
-const camel = (k) => (k.startsWith('--') ? k : k.replace(/^-ms-/, 'ms-').replace(/-([a-z])/g, (_, c) => c.toUpperCase()));
+const camel = (k) => (k.startsWith('--') ? k : k.replace(/^-ms-/, 'ms-').replace(/[-:]([a-z])/g, (_, c) => c.toUpperCase()));
 const NAMES = {class: 'className', for: 'htmlFor'};
 class Words {
   constructor(data) {
@@ -72,6 +72,28 @@ class Words {
   remove() { this.up?.removeChild(this); }
 }
 export const words = (data) => new Words(data);
+/** The elements of a tree that was read from text. */
+const built = (n, xml = false) => {
+  if (typeof n === 'string') return words(n);
+  const e = element(n.t), {style, ...attrs} = n.p;
+  Object.assign(e[OWN], {attrs, look: {...style}, xml});
+  e[OWN].put(n.c.map((c) => built(c, xml)));
+  return e;
+};
+/** DOMParser: a text as a document of its own. */
+export class DOMParser {
+  parseFromString(text, type) {
+    const xml = !/html/.test(type || 'text/html'), all = parseHtml(String(text), xml), top = xml ? all.find((n) => n.t) : all.find((n) => n.t === 'html') ?? {t: 'html', p: {}, c: all};
+    if (!top) return new DOMParser().parseFromString('<parsererror>there is no element</parsererror>', 'text/xml');
+    if (!xml && !top.c.some((n) => n.t === 'body')) top.c = [...(top.c.some((n) => n.t === 'head') ? top.c.filter((n) => n.t === 'head') : [{t: 'head', p: {}, c: []}]), {t: 'body', p: {}, c: top.c.filter((n) => n.t !== 'head')}];
+    const e = built(top, xml), all_ = (q) => find([e[OWN].node()], q).map(standIn);
+    return {nodeType: 9, nodeName: '#document', documentElement: e, childNodes: [e], children: [e], firstChild: e, contentType: type, querySelectorAll: all_, querySelector: (q) => all_(q)[0] ?? null, getElementsByTagName: all_, getElementsByClassName: (c) => all_(c.trim().split(/\s+/).map((q) => `.${q}`).join('')), getElementById: (id) => all_(`[id="${String(id).replace(/["\\]/g, '\\$&')}"]`)[0] ?? null,
+      get head() { return all_('head')[0] ?? null; }, get body() { return all_('body')[0] ?? null; }, createElement: element, createElementNS: (_, t) => element(t), createTextNode: words, importNode: (q, deep) => q.cloneNode(deep), adoptNode: (q) => q};
+  }
+}
+export class XMLSerializer {
+  serializeToString(n) { return n.nodeType === 9 ? written(n.documentElement[OWN].node(), true) : n.nodeType === 3 ? written(n.data) : written(n[OWN].node(), true); }
+}
 const node = (e) => (e instanceof Words ? e.data : e[OWN].node());
 const rect = ([x, y, r, b]) => {
   const q = {x, y, width: r - x, height: b - y, left: x, top: y, right: r, bottom: b};
@@ -88,6 +110,8 @@ const extent = (s) => new Frame(1, 1, 1, page.dir).pixels(frameOf(s)?.src ?? s);
 class Element {
   constructor(tag) {
     this.localName = tag;
+    /** Whether it comes from a file in which every name is as it stands. */
+    this.xml = false;
     this.nodeType = 1;
     /** React's own element, when the ref of one holds this; then what follows is only what was changed by hand: `more` stands behind React's
      *  children, `kids` in their place. */
@@ -102,12 +126,12 @@ class Element {
     this.kids = null;
     this.on = {};
     this.scrollTop = this.scrollLeft = 0;
-    /** A canvas: the context that it has. A video: who waits for its next picture. */
+    /** A canvas: the context that it has, WebGL's or a flat one. A video: who waits for its next picture. */
     this.gl = this.flat = null;
     this.calls = [];
   }
   get [OWN]() { return this; }
-  get tagName() { return /^[a-z][a-z0-9]*$/.test(this.localName) && !DRAWN.has(this.localName) ? this.localName.toUpperCase() : this.localName; }
+  get tagName() { return !this.xml && /^[a-z][a-z0-9]*$/.test(this.localName) && !DRAWN.has(this.localName) ? this.localName.toUpperCase() : this.localName; }
   get nodeName() { return this.tagName; }
   get ownerDocument() { return world.document; }
   /** React's element of the tree that is being made. */
@@ -171,8 +195,13 @@ class Element {
   setAttribute(k, v) {
     if (k === 'style') this.style.cssText = v;
     else this.attrs[NAMES[k] || (/^(data|aria)-/.test(k) ? k : camel(k))] = String(v);
+    // a canvas is empty when it was given a size, even the one that it had
+    if (this.flat && (k === 'width' || k === 'height')) this.flat.reset?.();
     change(this);
   }
+  getAttributeNS(ns, k) { return this.getAttribute(/xlink/.test(ns) && !/:/.test(k) ? `xlink:${k}` : k); }
+  hasAttributeNS(ns, k) { return this.getAttributeNS(ns, k) !== null; }
+  get attributes() { return Object.keys(this.node().p).filter((k) => !/^(children|data-(at|scope|clear))$/.test(k)).map((name) => ({name, localName: name, value: this.getAttribute(name)})); }
   setAttributeNS(_, k, v) { this.setAttribute(k.replace(/^xlink:href$/, 'href'), v); }
   removeAttribute(k) {
     if (k === 'style') this.look = {};
@@ -285,15 +314,27 @@ class Element {
   set textContent(v) { v === '' || v === null ? this.replaceChildren() : this.replaceChildren(words(v)); }
   get innerText() { return this.textContent; }
   set innerText(v) { this.textContent = v; }
-  set innerHTML(html) {
-    const made = (n) => {
-      if (typeof n === 'string') return words(n);
-      const e = element(n.t), {style, ...attrs} = n.p;
-      Object.assign(e[OWN], {attrs, look: style || {}});
-      e[OWN].put(n.c.map(made));
-      return e;
-    };
-    this.replaceChildren(...parseHtml(String(html)).map(made));
+  get innerHTML() { return this.node().c.map((c) => written(c, this.xml)).join(''); }
+  set innerHTML(html) { this.replaceChildren(...parseHtml(String(html), this.xml).map((n) => built(n, this.xml))); }
+  get outerHTML() { return written(this.node(), this.xml); }
+  cloneNode(deep = false) {
+    const n = this.node();
+    return built(deep ? n : {...n, c: []}, this.xml);
+  }
+  /** An element of a drawing: the drawing. */
+  get viewportElement() {
+    for (let q = this.parentNode; q?.nodeType === 1; q = q.parentNode) if (q.localName === 'svg') return q;
+    return null;
+  }
+  getElementById(id) { return this.querySelector(`[id="${String(id).replace(/["\\]/g, '\\$&')}"]`); }
+  /** The rules of a <style>. */
+  get sheet() {
+    if (this.localName !== 'style') lacks(`<${this.localName}>.sheet`);
+    const cssRules = [...this.textContent.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}@;]+)\{([^{}]*)\}/g)].map(([, on, of]) => {
+      const all = of.split(/;(?![^(]*\))/).map((q) => q.split(/:([\s\S]*)/).map((v) => v?.trim())).filter(([k, v]) => k && v), get = (k) => all.findLast(([q]) => q === k)?.[1] ?? '';
+      return {type: 1, selectorText: on.trim(), cssText: `${on.trim()} { ${of.trim()} }`, style: Object.assign(all.map(([k]) => k), {getPropertyValue: get, cssText: of.trim()})};
+    });
+    return {cssRules, rules: cssRules};
   }
 
   /* how large it is */
@@ -392,23 +433,59 @@ class Element {
   bitmap() {
     const e = this[OWN], src = String((e.localName === 'image' ? e.getAttribute('href') : e.src) || '');
     if (e.localName === 'canvas') {
+      if (e.flat?.pixels) return {data: e.flat.pixels(), width: e.width, height: e.height};
       const q = e.seen();
-      if (!q) return !e.gl && !e.flat ? {data: new Uint8Array(4 * e.width * e.height), width: e.width, height: e.height} : null;
+      if (!q) return e.gl ? null : {data: new Uint8Array(4 * e.width * e.height), width: e.width, height: e.height};
       const data = new Uint8Array(q.data);
       if (q.clear) for (let i = 0; i < data.length; i += 4) if (data[i + 3] % 255) for (let c = 0; c < 3; c++) data[i + c] = Math.min(255, Math.round((data[i + c] * 255) / data[i + 3]));
       return {data, width: q.w, height: q.h};
     }
     const film = e.localName === 'video' ? {src, at: Number(e.el?.p['data-at'] ?? 0), clear: true} : frameOf(src), file = fileOf(film?.src ?? src, page.dir);
-    if (/\.svg$/i.test(file)) return lacks('an SVG file as a texture');
+    if (vector(file)) {
+      const q = plain(raster({file, w: e.width || 300, h: e.height || 150}, page.dir));
+      return {data: q.data, width: q.w, height: q.h};
+    }
     const p = film ? moment(file, film.at, film.clear) : picture(file);
     if (!p) throw new Error(`There is no picture at ${src.slice(0, 100)}`);
     return p;
   }
-  /** What WebGL has drawn on this canvas: {data, w, h}, from the top, `clear`: its colours are multiplied. */
+  /** What has been drawn on this canvas: {data, w, h}, from the top, `clear`: its colours are multiplied; nothing when it is empty. */
   seen() {
-    const {gl} = this[OWN], q = gl?.show();
+    const {gl, flat} = this[OWN];
+    if (flat) {
+      const q = flat.show();
+      return q && {...q, clear: true};
+    }
+    const q = gl?.show();
     return q && {...q, clear: gl.at.alpha && gl.at.premultipliedAlpha, solid: !gl.at.alpha};
   }
+  /** Its pixels in a file: {bytes, type}. */
+  filed(type, quality) {
+    const p = this[OWN].bitmap() ?? {data: new Uint8Array(4 * this.width * this.height), width: this.width, height: this.height};
+    return filed(p, type, quality);
+  }
+  toDataURL(type, quality) {
+    if (this.localName !== 'canvas') lacks(`<${this.localName}>.toDataURL`);
+    if (!this.width || !this.height) return 'data:,';
+    const q = this.filed(type, quality);
+    return `data:${q.type};base64,${q.bytes.toString('base64')}`;
+  }
+  toBlob(f, type, quality) {
+    if (this.localName !== 'canvas') lacks(`<${this.localName}>.toBlob`);
+    const q = this.width && this.height ? this.filed(type, quality) : null, blob = q && new Blob([q.bytes], {type: q.type});
+    setTimeout(() => f(blob));
+  }
+  /** What a canvas that is no part of the page can do. */
+  async convertToBlob({type, quality} = {}) {
+    const q = this[OWN].filed(type, quality);
+    return new Blob([q.bytes], {type: q.type});
+  }
+  transferToImageBitmap() {
+    const e = this[OWN], q = e.seen(), out = new ImageBitmap(q ? {data: q.clear || q.solid ? q.data : new Uint8Array(raised(q)), width: q.w, height: q.h} : {data: new Uint8Array(4 * e.width * e.height), width: e.width, height: e.height});
+    e.flat?.wipe();
+    return out;
+  }
+  transferControlToOffscreen() { return this.me; }
   get duration() { return this.localName === 'video' ? media(fileOf(this.src, page.dir))?.seconds ?? NaN : lacks(`<${this.localName}>.duration`); }
   get videoWidth() { return this.localName === 'video' ? media(fileOf(this.src, page.dir))?.w ?? 0 : lacks(`<${this.localName}>.videoWidth`); }
   get videoHeight() { return this.localName === 'video' ? media(fileOf(this.src, page.dir))?.h ?? 0 : lacks(`<${this.localName}>.videoHeight`); }
@@ -418,11 +495,68 @@ class Element {
   cancelVideoFrameCallback() { this[OWN].calls = []; }
   getContext(kind, wish) {
     const e = this[OWN];
-    if (e.localName !== 'canvas' || !/^(2d|webgl2?|experimental-webgl)$/.test(kind)) lacks(`<${e.localName}>.getContext(${kind ? `'${kind}'` : ''})`);
-    if (kind === '2d') return e.gl ? null : (e.el ? lacks("<canvas>.getContext('2d')") : (e.flat ??= measurer()));
+    if (e.localName !== 'canvas' || !/^(2d|bitmaprenderer|webgl2?|experimental-webgl)$/.test(kind)) lacks(`<${e.localName}>.getContext(${kind ? `'${kind}'` : ''})`);
+    if (kind === '2d' || kind === 'bitmaprenderer') {
+      const Kind = kind === '2d' ? CanvasRenderingContext2D : ImageBitmapRenderingContext;
+      return e.gl || (e.flat && !(e.flat instanceof Kind)) ? null : (e.flat ??= new Kind(e.me, wish, STUDIO));
+    }
     return e.flat ? null : (e.gl ??= webgl(e.me, wish, kind !== 'webgl2'));
   }
 }
+/** Colours multiplied by their transparency, and the way back. */
+const raised = (q) => {
+  const d = new Uint8ClampedArray(q.data);
+  for (let i = 0; i < d.length; i += 4) if (d[i + 3] < 255) for (let c = 0; c < 3; c++) d[i + c] = Math.round((d[i + c] * d[i + 3]) / 255);
+  return d;
+};
+const plain = (q) => {
+  const d = new Uint8ClampedArray(q.data);
+  for (let i = 0; i < d.length; i += 4) if (d[i + 3] % 255) for (let c = 0; c < 3; c++) d[i + c] = Math.round((d[i + c] * 255) / d[i + 3]);
+  return {...q, data: d, clear: false};
+};
+/** What a canvas has to know of the page that it is in (see CanvasRenderingContext2D). */
+let known = '';
+const STUDIO = {
+  ImageData, dir: () => page.dir, changes: () => changes, tree: () => finished(tree),
+  ready() {
+    // the page's own fonts are there once it was laid out
+    const faces = page.faces(), key = `${page.css.length}*${faces.length}*${page.dir}`;
+    if (key !== known) new Frame(1, 1, 1, page.dir).place([], page.css, faces);
+    known = key;
+  },
+  rtl(canvas) {
+    if (/direction\s*:\s*rtl/.test(page.css) && pageOf(canvas)) return where(canvas)?.box?.s.direction === 'rtl';
+    for (let q = canvas; q?.nodeType === 1; q = q.parentNode) {
+      const d = q.style.direction || q.getAttribute('dir');
+      if (d) return d === 'rtl';
+    }
+    return false;
+  },
+  picture(q) {
+    const e = q?.[OWN];
+    if (!e) {
+      if (!(q instanceof ImageBitmap)) throw new TypeError("The provided value is not of type '(CSSImageValue or HTMLCanvasElement or HTMLImageElement or HTMLVideoElement or ImageBitmap or OffscreenCanvas or SVGImageElement or VideoFrame)'.");
+      if (!q.width || !q.height) throw new DOMException('The image source is detached.', 'InvalidStateError');
+      return {data: q.data, w: q.width, h: q.height, clear: !q.clean};
+    }
+    if (e.localName === 'canvas') {
+      if (!e.width || !e.height) throw new DOMException(`The image argument is a canvas element with a width or height of 0.`, 'InvalidStateError');
+      return e.seen();
+    }
+    const src = String((e.localName === 'image' ? e.getAttribute('href') : e.src) || '');
+    // a picture that is not here yet is not drawn
+    if (!src || (e.localName === 'img' && e.ready && !e.size)) return null;
+    if (e.localName === 'img' || e.localName === 'image') {
+      const film = frameOf(src), file = fileOf(film?.src ?? src, page.dir);
+      if (vector(file)) {
+        const [w, h] = e.size ?? extent(src);
+        return {file, w, h};
+      }
+    }
+    const p = e.bitmap();
+    return {data: p.data, w: p.width, h: p.height};
+  },
+};
 const DRAWN = new Set('svg g path rect circle ellipse line polyline polygon text tspan image use defs clipPath mask linearGradient radialGradient stop pattern filter symbol marker foreignObject textPath'.split(' '));
 let frame_ = null;
 const beside = (e, by, list) => {
@@ -572,26 +706,4 @@ function drawn(e) {
 function outline(e) {
   const [f, n] = drawn(e);
   return flatten(f.ops(n, {box: {w: page.width, h: page.height}}), ID, new Poly(), 0.01, 0);
-}
-/** The part of a canvas that measures text. */
-function measurer() {
-  const own = {font: '10px sans-serif', letterSpacing: '0px', wordSpacing: '0px', textAlign: 'start', textBaseline: 'alphabetic', direction: 'ltr', fontKerning: 'auto', fontStretch: 'normal', fontVariantCaps: 'normal', textRendering: 'auto', measureText(text) {
-    const s = longhands({font: this.font}), size = len(s.fontSize, 16, 16) ?? 10, letters = len(this.letterSpacing, size, size) || 0, words = len(this.wordSpacing, size, size) || 0, rtl = this.direction === 'rtl';
-    const say = String(text).replace(/\s/g, ' '), gaps = (words * (say.match(/ /g) || []).length) || 0;
-    // Chrome measures the pixels that every sign takes, one after the other: a row counts from a tenth of it on, and an installed font has whole rows
-    let b = [0, 0, 0, 0], shift = 0;
-    const each = (ops, x, y, font) => {
-      const p = flatten(ops, [1, 0, 0, 1, -x, -y], new Poly(), 0.02), q = p.n ? [Infinity, Infinity, -Infinity, -Infinity] : [0, 0, 0, 0];
-      for (let i = 0; i < p.n; i++) q[0] = Math.min(q[0], p.x[i]), q[1] = Math.min(q[1], p.y[i]), q[2] = Math.max(q[2], p.x[i]), q[3] = Math.max(q[3], p.y[i]);
-      const least = font.system ? 0.5 : 0.1, r = p.n ? [Math.floor(q[0] - 0.26) + x + shift, Math.floor(q[1] + least) + y, Math.ceil(q[2] + 0.26) + x + shift, Math.ceil(q[3] - least) + y] : [x + shift, y, x + shift, y];
-      if (b[0] === b[2] || b[1] === b[3]) b = r;
-      else if (p.n) b = [Math.min(b[0], r[0]), Math.min(b[1], r[1]), Math.max(b[2], r[2]), Math.max(b[3], r[3])];
-      if (!p.n) shift += words;
-    };
-    // unlike a page, a canvas sets a line word by word, unless it is told to take care
-    const L = layout(say, {family: s.fontFamily, weight: s.fontWeight, italic: /italic|oblique/.test(s.fontStyle), size, spacing: letters, rtl, ...tune({fontKerning: this.fontKerning, fontStretch: this.fontStretch, fontVariantCaps: this.fontVariantCaps}, letters), apart: this.fontKerning === 'auto' && !/^(optimizeLegibility|geometricPrecision)$/i.test(this.textRendering), each});
-    const width = L.width + gaps, from = this.textAlign === 'center' ? -width / 2 : this.textAlign === 'right' || (this.textAlign === 'end') !== rtl && /^(start|end)$/.test(this.textAlign) ? -width : 0, up = Math.round(L.ascent), down = Math.round(L.descent);
-    return {width, actualBoundingBoxLeft: -b[0] - from, actualBoundingBoxRight: b[2] + from, actualBoundingBoxAscent: -b[1], actualBoundingBoxDescent: b[3], fontBoundingBoxAscent: up, fontBoundingBoxDescent: down, emHeightAscent: up, emHeightDescent: down, alphabeticBaseline: 0};
-  }};
-  return new Proxy(own, {get: (o, k) => (k in o || typeof k === 'symbol' ? o[k] : lacks(`canvas.${k}`)), set: (o, k, v) => (k in o && !(k === 'textBaseline' && v !== 'alphabetic') ? ((o[k] = v), true) : lacks(`canvas.${String(k)}`))});
 }

@@ -46,7 +46,7 @@ const KNOWN = `children key ref id style d x y width height cx cy r rx ry x1 y1 
 for (const s of ['Top', 'Right', 'Bottom', 'Left']) KNOWN.push(`padding${s}`, `margin${s}`, `border${s}Width`, `border${s}Style`, `border${s}Color`);
 for (const s of ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft']) KNOWN.push(`border${s}Radius`);
 const KEYS = new Map([...KNOWN.map((k) => [k, 2]), ...INHERIT.map((k) => [k, 1])]);
-const BLEND = {normal: 0, multiply: 1, screen: 2, overlay: 3, darken: 4, lighten: 5, 'color-dodge': 6, 'color-burn': 7, 'hard-light': 8, 'soft-light': 9,
+export const BLEND = {normal: 0, multiply: 1, screen: 2, overlay: 3, darken: 4, lighten: 5, 'color-dodge': 6, 'color-burn': 7, 'hard-light': 8, 'soft-light': 9,
   difference: 10, exclusion: 11, hue: 12, saturation: 13, color: 14, luminosity: 15, 'plus-lighter': 16};
 const SHAPES = new Set(['path', 'rect', 'circle', 'ellipse', 'line', 'polygon', 'polyline', 'text']);
 /** Filter steps that look further than their own pixel. */
@@ -117,7 +117,7 @@ const textBox = (parts, k) => parts.reduce((b, p) => {
 }, [Infinity, Infinity, -Infinity, -Infinity]);
 const lutCache = new Cache(2000);
 /** 256 premultiplied colours for a list of [offset, r, g, b, a] stops. CSS gradients blend premultiplied colours. */
-function lutFor(stops, css) {
+export function lutFor(stops, css) {
   const key = (css ? 'c' : 's') + stops.join('|');
   let e = lutCache.get(key);
   if (e) return e;
@@ -203,7 +203,7 @@ function drawing(file) {
   }
   return v;
 }
-const vector = (file) => /\.svg$/i.test(file);
+export const vector = (file) => /\.svg$/i.test(file);
 const sizes = new Map();
 /** Width and height of a PNG or JPEG file, or null. */
 function imageSize(file) {
@@ -230,7 +230,8 @@ const TWO = new Set(['feComposite', 'feBlend', 'feDisplacementMap']), NONE = new
 
 /** Collects the passes, filter steps and data of one frame. */
 export class Frame extends Boxes {
-  constructor(width, height, scale = 1, publicDir = '') {
+  /** `into`: the lists to write to, when it is not a frame of the film. */
+  constructor(width, height, scale = 1, publicDir = '', into = store) {
     super();
     this.layout = new Layout(this);
     this.publicDir = publicDir;
@@ -245,8 +246,8 @@ export class Frame extends Boxes {
     this.spare = [];
     this.used = new Map();
     this.log = [];
-    this.bytes = store.data.clear();
-    this.segs = store.segs.clear();
+    this.bytes = into.data.clear();
+    this.segs = into.segs.clear();
     this.luts = new Map();
     this.ids = new Map();
     this.scopes = new Map();
@@ -379,12 +380,17 @@ export class Frame extends Boxes {
     if (background) this.rect(st, 0, 0, this.width, this.height, background);
     this.inside(top, st);
     this.close(pass, main);
+    const {head, blob} = this.message(main, room);
+    return {head, blob, warnings: [...this.warnings], waits: this.waits};
+  }
+  /** What the drawing process is told, once every picture is closed; `main` is the one that is wanted. */
+  message(main, room = (n) => new Uint8Array(n)) {
     const {bytes, segs} = this, luts = (bytes.n + 15) & ~15, edges = luts + 4096 * Math.max(1, this.luts.size), blob = room(edges + 2 * segs.n);
     blob.set(bytes.view());
     for (const {index, data} of this.luts.values()) new Float32Array(blob.buffer, blob.byteOffset + luts + 4096 * index, 1024).set(data);
     new Int16Array(blob.buffer, blob.byteOffset + edges, segs.n).set(segs.view());
     tidy();
-    return {head: {w: this.w, h: this.h, main, pool: this.pool, luts, segs: edges, steps: this.steps, bytes: blob.byteLength}, blob, warnings: [...this.warnings], waits: this.waits};
+    return {head: {w: this.w, h: this.h, main, pool: this.pool, luts, segs: edges, steps: this.steps, bytes: blob.byteLength}, blob};
   }
 
   style(p, s) {

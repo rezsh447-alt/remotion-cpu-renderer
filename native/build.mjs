@@ -82,12 +82,12 @@ function common(chain) {
     fs.renameSync(part, file);
   });
 }
-const glFile = () => path.join(BUILD, `gl-${hash(source('gl.rs'), source('card.rs'), SHADE)}.node`);
+const glFile = () => path.join(BUILD, `gl-${hash(source('gl.rs'), source('card.rs'), source('worker.rs'), SHADE)}.node`);
 /** The file with the toolchain that could make it. */
 const chainFile = (file) => file.replace(/node$/, 'json');
 function buildGl(say) {
   return once(glFile(), (file) => {
-    say('Building the 3D part (once, about half a minute)');
+    say('Building the part that draws 3D scenes and canvases (once, about a minute)');
     let from;
     const chain = compile(file, (c) => ['--edition', '2024', ...FAST, '--crate-type', 'cdylib', '--crate-name', 'gl', '--extern', `shade=${(from = common(c))}`, 'gl.rs']);
     fs.writeFileSync(chainFile(file), JSON.stringify({chain, from}));

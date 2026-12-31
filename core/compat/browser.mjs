@@ -1,14 +1,17 @@
 /** What a film's code finds in place of a browser's own names. Whatever would need a real page says so with an error; then Remotion
  *  itself has to draw the film (see core/browser.mjs). Nothing of a browser is quietly missing. */
-import {computed, element, inPage, leftIn, queried, rootElement, words, world} from '../dom.mjs';
+import {CanvasGradient, CanvasPattern, CanvasRenderingContext2D, ImageBitmapRenderingContext, OffscreenCanvasRenderingContext2D, Path2D} from '../canvas.mjs';
+import {computed, DOMParser, element, inPage, leftIn, queried, rootElement, words, world, XMLSerializer} from '../dom.mjs';
 import {Font, rule} from '../fonts.mjs';
+import {DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMRect} from '../matrix.mjs';
 import {pcm} from '../media.mjs';
 import {PLACE, Waiting} from '../remote.mjs';
 import {bitmap, ImageBitmap, ImageData, kinds} from '../stage.mjs';
 import {browser_, dir_, fetch_, view_} from './remotion.mjs';
 import {Worker, XMLHttpRequest} from './worker.mjs';
 
-export {ImageBitmap, ImageData, Worker, XMLHttpRequest};
+export {CanvasGradient, CanvasPattern, CanvasRenderingContext2D, DOMMatrix, DOMMatrixReadOnly, DOMParser, DOMPoint, DOMRect, ImageBitmap, ImageBitmapRenderingContext, ImageData, OffscreenCanvasRenderingContext2D, Path2D, Worker, XMLHttpRequest, XMLSerializer};
+export const DOMPointReadOnly = DOMPoint, DOMRectReadOnly = DOMRect, WebKitCSSMatrix = DOMMatrix;
 
 const nothing = () => {};
 export const requestAnimationFrame = (f) => setTimeout(() => f(performance.now()), 4), cancelAnimationFrame = (n) => clearTimeout(n);
@@ -125,7 +128,7 @@ export class Request extends globalThis.Request {
 /** Events that something in a film makes and sends itself. */
 const event = (name) => ({[name]: class extends Event { constructor(type, init = {}) { super(type, init); for (const [k, v] of Object.entries(init)) if (!(k in this)) this[k] = v; } }}[name]);
 export const ProgressEvent = event('ProgressEvent'), UIEvent = event('UIEvent'), MouseEvent = event('MouseEvent'), PointerEvent = event('PointerEvent'), KeyboardEvent = event('KeyboardEvent');
-const MORE = {ProgressEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, matchMedia, getComputedStyle, createImageBitmap, screen, OffscreenCanvas, HTMLElement, SVGElement, Element, HTMLCanvasElement, HTMLVideoElement, HTMLDivElement, HTMLImageElement, ...kinds, ImageBitmap, ImageData, Worker, XMLHttpRequest, Request, document, FontFace, Image, ResizeObserver, AudioBuffer, get AudioContext() { return Sounds; }, get webkitAudioContext() { return Sounds; }, get OfflineAudioContext() { return Sounds; }};
+const MORE = {ProgressEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, matchMedia, getComputedStyle, createImageBitmap, screen, OffscreenCanvas, HTMLElement, SVGElement, Element, HTMLCanvasElement, HTMLVideoElement, HTMLDivElement, HTMLImageElement, ...kinds, CanvasGradient, CanvasPattern, CanvasRenderingContext2D, DOMMatrix, DOMMatrixReadOnly, DOMParser, XMLSerializer, DOMPoint, DOMPointReadOnly, DOMRect, DOMRectReadOnly, WebKitCSSMatrix, ImageBitmapRenderingContext, OffscreenCanvasRenderingContext2D, Path2D, ImageBitmap, ImageData, Worker, XMLHttpRequest, Request, document, FontFace, Image, ResizeObserver, AudioBuffer, get AudioContext() { return Sounds; }, get webkitAudioContext() { return Sounds; }, get OfflineAudioContext() { return Sounds; }};
 own.document = world.document = document;
 export const localStorage = guard('localStorage', {}), sessionStorage = guard('sessionStorage', {});
 /** Sound as numbers from -1 to 1. */
@@ -157,7 +160,7 @@ class Sounds {
     }
   }
 }
-export const AudioContext = Sounds, OfflineAudioContext = Sounds, Path2D = made('Path2D'), DOMParser = made('DOMParser'), DOMMatrix = made('DOMMatrix'),
+export const AudioContext = Sounds, OfflineAudioContext = Sounds,
   Node = made('Node'), IntersectionObserver = made('IntersectionObserver'), MutationObserver = made('MutationObserver'),
   VideoDecoder = made('VideoDecoder'), ImageDecoder = made('ImageDecoder'), AudioDecoder = made('AudioDecoder');
 /** What the film has put into its page beside React: its own fonts and style sheets. */

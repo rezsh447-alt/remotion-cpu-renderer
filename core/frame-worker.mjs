@@ -1,6 +1,7 @@
 /** A thread that turns frames into data for the drawing process. */
 import {parentPort} from 'node:worker_threads';
 import {pathToFileURL} from 'node:url';
+import {murmurs} from './canvas.mjs';
 import {setPage} from './dom.mjs';
 import {asked, forget} from './react.mjs';
 import {forgetRemote, Waiting} from './remote.mjs';
@@ -19,6 +20,7 @@ async function begin(job) {
   clear();
   choose(gpu, browser);
   forgetRemote();
+  murmurs.clear();
   if (!programs.has(url)) programs.set(url, await import(url));
   const {default: p, CSS_: css = ''} = programs.get(url), run = (make, more) => settle(make, {loaded: p.loaded, ms: timeout, ...more});
   if (p.begin) await p.begin(film.props ? film : {...(await p.describe(run)), ...film}, run);
@@ -67,7 +69,7 @@ async function draw(m) {
       await begin({...now.job, gpu: 'off'});
       return draw(m);
     }
-    const {head, blob, warnings} = r, all = picture ? warnings : [...new Set([...left, ...warnings])];
+    const {head, blob, warnings} = r, all = picture ? warnings : [...new Set([...left, ...murmurs, ...warnings])];
     return dry ? {id, sounds, needs, warnings: all} : {id, head, blob, warnings: all, sounds, needs, by: drawnBy(), ms: [t1 - t, performance.now() - t1]};
   }
 }

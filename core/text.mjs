@@ -104,12 +104,14 @@ const bolder = (f, id, px) => {
   return g;
 };
 
+/** Fonts with many signs, on computers without Windows. */
+const ELSEWHERE = process.platform === 'win32' ? [] : ['dejavu sans', 'noto sans', 'noto sans arabic', 'geeza pro', 'arial unicode ms'];
 /** The font that Chrome takes on Windows for a sign that no font of the list has: asked of Chrome itself, sign by sign. */
 function spare(ch, weight) {
   const c = ch.codePointAt(0), from = (a, b) => c >= a && c <= b;
   const name = /\p{Emoji}/u.test(ch) ? '' : from(0x2460, 0x24fe) ? 'ms pgothic' : from(0x2400, 0x2424) || from(0x2500, 0x2595) ? 'lucida sans unicode'
     : from(0x2190, 0x23ff) || from(0x25a0, 0x25ff) || from(0x27c0, 0x27ff) || from(0x2900, 0x2aff) ? 'cambria math' : '';
-  for (const q of [name, 'segoe ui symbol', 'segoe ui']) {
+  for (const q of [name, 'segoe ui symbol', 'segoe ui', ...ELSEWHERE]) {
     const f = q && system(q, weight);
     if (f && has(f, ch)) return f;
   }

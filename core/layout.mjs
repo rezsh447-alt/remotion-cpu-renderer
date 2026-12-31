@@ -60,7 +60,7 @@ export class Layout {
 
   /** The box of element n. `hold`: the box that absolute boxes inside go by; `up`: the box around it. */
   box(n, s, hold, up, item) {
-    const p = n.p, own = {...longhands(USUAL[n.t], REPLACED.has(n.t) ? {width: attr(p.width), height: attr(p.height)} : null, p.style)}, css = own;
+    const p = n.p, own = {...longhands(USUAL[n.t], REPLACED.has(n.t) && n.t !== 'canvas' ? {width: attr(p.width), height: attr(p.height)} : null, p.style)}, css = own;
     const b = {n, css, s: this.f.inherit(n, css, s), up, item, hold, kids: [], ids: this.f.ids};
     this.boxes.set(n, b);
     if (holds(css)) b.out = [];

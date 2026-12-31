@@ -1,4 +1,5 @@
 /** Files from the network and those written into an address (data:...): each is brought once into the cache and then used like any other. */
+import {resolveObjectURL} from 'node:buffer';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,7 +9,7 @@ import {pipeline} from 'node:stream/promises';
 const STORE = path.join(process.cwd(), 'node_modules', '.cache', 'remotion-cpu-renderer', 'remote'), known = new Map();
 /** The address of the page that the film seems to be. */
 export const PLACE = 'http://localhost:3000/';
-export const remote = (src) => /^(https?:)?\/\//i.test(src);
+export const remote = (src) => /^((https?:)?\/\/|blob:)/i.test(src);
 const TYPES = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/svg+xml': 'svg', 'image/avif': 'avif', 'image/bmp': 'bmp', 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov', 'audio/mpeg': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/mp4': 'm4a', 'audio/aac': 'aac', 'audio/ogg': 'ogg'};
 const hash = (s) => crypto.createHash('sha256').update(s).digest('hex').slice(0, 24);
 
@@ -58,6 +59,12 @@ const age = (f) => {
 async function bring(url) {
   const name = hash(url), note = path.join(STORE, `${name}.json`), part = path.join(STORE, `${name}.part`);
   fs.mkdirSync(STORE, {recursive: true});
+  if (url.startsWith('blob:')) {
+    // something that the film has made itself
+    const blob = resolveObjectURL(url);
+    if (!blob) throw new Error('there is nothing at this address any more');
+    return kept(Buffer.from(await blob.arrayBuffer()), blob.type);
+  }
   const read = () => {
     try {
       const n = JSON.parse(fs.readFileSync(note, 'utf8'));
@@ -110,7 +117,13 @@ export function unpacked(src) {
   const [, head, body] = src.match(/^data:([^,]*),([\s\S]*)$/i) || [];
   if (body === undefined) throw new Error(`${src.slice(0, 60)} is no data: address`);
   const type = head.split(';')[0].toLowerCase(), bytes = /;\s*base64/i.test(head) ? Buffer.from(decodeURIComponent(body), 'base64') : Buffer.from(/%[0-9a-f]{2}/i.test(body) ? decodeURIComponent(body.replace(/%(?![0-9a-f]{2})/gi, '%25')) : body);
-  f = path.join(STORE, `${hash(src)}.${TYPES[type] || type.split('/').pop().replace(/\W.*/, '') || 'txt'}`);
+  f = kept(bytes, type);
+  known.set(src, f);
+  return f;
+}
+/** A file with these bytes. */
+function kept(bytes, type) {
+  const f = path.join(STORE, `${hash(bytes)}.${TYPES[type] || type.split('/').pop().replace(/\W.*/, '') || 'txt'}`);
   if (!fs.existsSync(f)) {
     fs.mkdirSync(STORE, {recursive: true});
     const part = `${f}.${process.pid}.${Math.random().toString(36).slice(2)}`;
@@ -121,6 +134,5 @@ export function unpacked(src) {
       fs.rmSync(part, {force: true}); // another thread was first
     }
   }
-  known.set(src, f);
   return f;
 }

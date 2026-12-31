@@ -187,5 +187,5 @@ export async function bitmap(source, ...more) {
     if (y + row >= 0 && y + row < p.height && x >= 0) out.set(from.subarray(4 * ((y + row) * p.width + x), 4 * ((y + row) * p.width + Math.min(p.width, x + w))), 4 * j * w);
   }
   if (!clean) for (let i = 0; i < out.length; i += 4) if (out[i + 3] < 255) for (let c = 0; c < 3; c++) out[i + c] = Math.round((out[i + c] * out[i + 3]) / 255);
-  return new ImageBitmap({data: out, width: w, height: h});
+  return new ImageBitmap({data: out, width: w, height: h, clean});
 }

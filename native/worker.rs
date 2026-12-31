@@ -1,6 +1,6 @@
 //! The drawing process: takes frames as tiles, edges, paints and filter steps (see core/svg.mjs) on stdin, draws them on all
 //! cores, answers on stdout and hands video frames to FFmpeg. Messages both ways: [u32 length][JSON][bytes].
-//! One file, no crates; native/build.mjs compiles it.
+//! One file, no crates; native/build.mjs compiles it. gl.rs has it inside as well, to draw canvases without a way through a pipe: see paint().
 //!
 //! open    start encoder number `to`: file, w, h, pix (a pixel format of FFmpeg), matrix, args (all that FFmpeg is called with)
 //! frame   draw a picture; `sink` is "video" (to encoder `to`), or says how it is returned: "png" (its rows), "jpeg" or a pixel
@@ -34,7 +34,9 @@ struct Shared { state: Mutex<(u64, Option<Send_>, usize)>, go: Condvar, done: Co
 #[derive(Clone, Copy)]
 struct Send_(Job, usize);
 unsafe impl Send for Send_ {}
-struct Crew { s: Arc<Shared>, n: usize }
+/// `other`: whoever shares out the work instead.
+struct Crew { s: Arc<Shared>, n: usize, other: Option<Share> }
+pub type Share = fn(usize, &(dyn Fn(usize) + Sync));
 impl Crew {
     fn new(n: usize) -> Crew {
         let s = Arc::new(Shared { state: Mutex::new((0, None, 0)), go: Condvar::new(), done: Condvar::new(), next: AtomicUsize::new(0) });
@@ -56,10 +58,11 @@ impl Crew {
                 }
             });
         }
-        Crew { s, n }
+        Crew { s, n, other: None }
     }
     /// f(0), f(1) ... f(count-1), on all cores; comes back when all are done.
     fn run(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
+        if let Some(share) = self.other { return share(count, f); }
         // the job lives on this stack frame, and no thread touches it after `done`
         let job = Send_(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), Job>(f) }, count);
         self.s.next.store(0, SeqCst);
@@ -237,16 +240,28 @@ fn union(segs: &[[i16; 5]], area: f32, out: &mut [f32; N]) {
     });
 }
 
-/// `beyond`: what lies outside of a picture, 0 nothing, 1 the picture again, 2 its edge; 3 is 2 with square pixels.
+/// `beyond`: what lies outside of a picture, 0 nothing, 1 the picture again, 2 its edge, 4 the picture again to the sides only, 5 up and
+/// down only; 3 is 2 with square pixels, and so is anything with 8 added. With 16 it is enlarged softly.
 fn texel(pool: Mem, off: usize, w: i32, h: i32, mut x: i32, mut y: i32, beyond: i32) -> P4 {
-    if beyond == 1 { x = x.rem_euclid(w); y = y.rem_euclid(h); } else if beyond > 1 { x = x.clamp(0, w - 1); y = y.clamp(0, h - 1); } else if x < 0 || y < 0 || x >= w || y >= h { return [0.; 4]; }
+    let beyond = beyond & 7;
+    if beyond == 4 { x = x.rem_euclid(w); } else if beyond == 5 { y = y.rem_euclid(h); }
+    if beyond == 1 { x = x.rem_euclid(w); y = y.rem_euclid(h); } else if beyond == 2 || beyond == 3 { x = x.clamp(0, w - 1); y = y.clamp(0, h - 1); } else if x < 0 || y < 0 || x >= w || y >= h { return [0.; 4]; }
     pool.get(off + (y * w + x) as usize)
 }
 fn bilinear(pool: Mem, off: usize, w: i32, h: i32, u: f32, v: f32, beyond: i32) -> P4 {
-    if beyond == 3 { return texel(pool, off, w, h, u.floor() as i32, v.floor() as i32, beyond); }
+    if beyond == 3 || beyond & 8 != 0 { return texel(pool, off, w, h, u.floor() as i32, v.floor() as i32, beyond); }
     let (u, v) = (u - 0.5, v - 0.5);
     let (fu, fv) = (u.floor(), v.floor());
     let (a, b, x, y) = (u - fu, v - fv, fu as i32, fv as i32);
+    if beyond & 16 != 0 {
+        // Mitchell's and Netravali's curve through four points each way
+        let k = |t: f32| { let (q, r) = (t * t, t * t * t); [(1. - 9. * t + 15. * q - 7. * r) / 18., (16. - 36. * q + 21. * r) / 18., (1. + 9. * t + 27. * q - 21. * r) / 18., (7. * r - 6. * q) / 18.] };
+        let (ka, kb) = (k(a), k(b));
+        let mut o = [0f32; 4];
+        for j in 0..4 { for i in 0..4 { o = add(o, mul(texel(pool, off, w, h, x + i as i32 - 1, y + j as i32 - 1, beyond), ka[i] * kb[j])); } }
+        let alpha = sat(o[3]);
+        return [o[0].clamp(0., alpha), o[1].clamp(0., alpha), o[2].clamp(0., alpha), alpha];
+    }
     if a < 1e-3 && b < 1e-3 { return texel(pool, off, w, h, x, y, beyond); }
     let t = |i, j| texel(pool, off, w, h, x + i, y + j, beyond);
     add(mul(add(mul(t(0, 0), 1. - a), mul(t(1, 0), a)), 1. - b), mul(add(mul(t(0, 1), 1. - a), mul(t(1, 1), a)), b))
@@ -264,7 +279,7 @@ fn smooth(pool: Mem, off: usize, w: i32, h: i32, u: f32, v: f32) -> P4 {
     std::array::from_fn(|k| { let (m, n) = (c[k] + (d[k] - c[k]) * a, e[k] + (f[k] - e[k]) * a); m + (n - m) * b })
 }
 
-/// Paints: 0 a colour, 1 a linear gradient, 2 a radial one, 3 a picture, 4 a gradient round a point .
+/// Paints: 0 a colour, 1 a linear gradient, 2 a radial one, 3 a picture, 4 a gradient round a point, 5 one from a circle to another.
 fn paint_at(kind: i32, p: &[f32; 16], x: f32, y: f32, luts: Bytes, pool: Mem) -> P4 {
     if kind == 3 {
         let q = |i: usize| p[i].to_bits() as i32;
@@ -281,6 +296,19 @@ fn paint_at(kind: i32, p: &[f32; 16], x: f32, y: f32, luts: Bytes, pool: Mem) ->
     }
     if kind == 4 { t = t.atan2(-(p[8] * x + p[9] * y + p[10])) * 0.15915494 - p[11]; }
     if kind == 4 || p[14] == 1. { t -= t.floor(); } else if p[14] == 2. { t = (t - 2. * (t * 0.5 + 0.5).floor()).abs(); }
+    if kind == 5 {
+        // the last circle on the way from the first one that passes here: how far the second centre lies from the first, its radius, how much it grows
+        let (v, cx, cy, r, dr) = (p[8] * x + p[9] * y + p[10], p[1], p[2], p[3], p[11]);
+        let (a, b, c) = (cx * cx + cy * cy - dr * dr, t * cx + v * cy + r * dr, t * t + v * v - r * r);
+        let fits = |t: f32| r + t * dr >= 0.;
+        t = if a.abs() < 1e-7 * (cx * cx + cy * cy + dr * dr) { if b == 0. || !fits(c / (2. * b)) { return [0.; 4]; } c / (2. * b) } else {
+            let d = b * b - a * c;
+            if d < 0. { return [0.; 4]; }
+            let (one, two) = ((b + d.sqrt()) / a, (b - d.sqrt()) / a);
+            let (far, near) = (one.max(two), one.min(two));
+            if fits(far) { far } else if fits(near) { near } else { return [0.; 4]; }
+        };
+    }
     let t = sat(t) * 255.;
     let i = (t as usize).min(254);
     let (k, at) = (t - i as f32, 16 * (p[13] as usize * 256 + i));
@@ -335,6 +363,23 @@ fn blend(m: i32, s: P4, b: P4) -> P4 {
     let k = s[3] * b[3];
     let q = |i: usize| s[i] * (1. - b[3]) + b[i] * (1. - s[3]) + k * r[i];
     [q(0), q(1), q(2), s[3] + b[3] - k]
+}
+
+/// Two pictures put together the way a canvas can: both premultiplied, `s` the new one. 17 in, 18 out, 19 atop; 20 below, 21 to 23 the same with
+/// the old one kept; 24 either, 25 only the new one.
+fn duff(m: i32, s: P4, b: P4) -> P4 {
+    let (f, g) = match m {
+        17 => (b[3], 0.),
+        18 => (1. - b[3], 0.),
+        19 => (b[3], 1. - s[3]),
+        20 => (1. - b[3], 1.),
+        21 => (0., s[3]),
+        22 => (0., 1. - s[3]),
+        23 => (1. - b[3], s[3]),
+        24 => (1. - b[3], 1. - s[3]),
+        _ => (1., 0.),
+    };
+    add(mul(s, f), mul(b, g))
 }
 
 /// Light letters are drawn a little heavier (Skia's text gamma and contrast). k: how light the letter is, 0..7.
@@ -434,6 +479,8 @@ impl Fine {
                             b.b[i] = s.b[i] * a + b.b[i] * k;
                             b.a[i] = s.a[i] * a + b.a[i] * k;
                         }
+                    } else if c[1] > 16 {
+                        for i in 0..N { let (k, o) = (cov.0[i], b.get(i)); if k > 0. { b.put(i, add(mul(duff(c[1], s.get(i), o), k), mul(o, 1. - k))); } }
                     } else { for i in 0..N { b.put(i, blend(c[1], mul(s.get(i), cov.0[i]), b.get(i))); } }
                     sp -= 1;
                 }
@@ -1193,6 +1240,35 @@ fn status(at: &Path) -> String {
 }
 #[cfg(not(windows))]
 fn status(_: &Path) -> String { "{\"ram\":1048576,\"commit\":1048576,\"disk\":1048576}".into() }
+
+thread_local!(static HERE: std::cell::RefCell<Option<Renderer>> = const { std::cell::RefCell::new(None) });
+/// Draws one picture for the thread that asks, as four bytes for each pixel, colours multiplied. `head`: what a "frame" message says, `share`: who
+/// has the cores.
+pub fn paint(head: &str, data: &[u8], out: &mut [u8], share: Share) -> Result<(), String> {
+    HERE.with(|r| {
+        let mut r = r.borrow_mut();
+        let r = r.get_or_insert_with(|| {
+            let mut crew = Crew::new(1);
+            crew.other = Some(share);
+            Renderer { crew, pool: Vec::new(), acc: Vec::new(), files: HashMap::new(), reels: Reels::default(), count: 0, times: None }
+        });
+        let m = J::parse(head.as_bytes());
+        let (w, h) = (m.get("w").us(), m.get("h").us());
+        if out.len() < 4 * w * h { return Err("too little room for a picture".into()); }
+        let img = r.draw(&m, Bytes(data.as_ptr() as *mut u8))?.ok_or("nothing was drawn")?;
+        let o = Bytes(out.as_mut_ptr());
+        r.crew.run(h.div_ceil(16), &|k| {
+            let o = o;
+            for y in k * 16..(k * 16 + 16).min(h) {
+                let to = unsafe { std::slice::from_raw_parts_mut(o.0.add(4 * y * w), 4 * w) };
+                for (t, c) in to.iter_mut().zip(img.row(y * w, w)) { *t = (sat(*c) * 255. + 0.5) as u8; }
+            }
+        });
+        // one large picture is no reason to hold on to its room
+        if r.pool.len() > 1 << 24 { r.pool = Vec::new(); }
+        Ok(())
+    })
+}
 
 fn main() {
     full_speed(std::process::id());

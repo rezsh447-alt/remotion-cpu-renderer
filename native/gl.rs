@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 mod card;
+#[path = "worker.rs"]
+#[allow(dead_code)]
+mod worker;
 
 pub type Fault = Result<(), String>;
 
@@ -2809,7 +2812,7 @@ enum Context {
     Card(Box<card::Card>),
 }
 static CONTEXTS: Mutex<Vec<Option<Arc<Mutex<Context>>>>> = Mutex::new(Vec::new());
-const CALLS: [&str; 10] = ["open", "run", "show", "read", "peek", "shut", "lib", "card", "waited", "cores"];
+const CALLS: [&str; 11] = ["open", "run", "show", "read", "peek", "shut", "lib", "card", "paint", "waited", "cores"];
 unsafe extern "C" fn call(env: V, info: V) -> V {
     unsafe {
         let n = node();
@@ -2935,6 +2938,11 @@ unsafe fn act(env: V, which: usize, args: &[V; 12]) -> Result<V, String> {
                 let mut v = std::ptr::null_mut();
                 (n.create_string_utf8)(env, s.as_ptr() as *const c_char, s.len(), &mut v);
                 v
+            }
+            // a canvas: what is to be drawn, its data, and room for the picture
+            "paint" => {
+                worker::paint(&text(args[0]), data(args[1]), data(args[2]), crew)?;
+                none
             }
             "waited" => give(WAITED.load(SeqCst) as f64),
             _ => give(the_crew().count as f64),

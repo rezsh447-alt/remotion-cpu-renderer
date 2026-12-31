@@ -13,12 +13,19 @@ const chunk = (type, data) => {
   return out;
 };
 /** `rows`: every row with the number of its filter in front, `depth` bytes per pixel. */
-async function png({data, depth, width, height}) {
+const png = async (p) => wrapped(p, await deflate(p.data, {level: 4}));
+function wrapped({depth, width, height}, packed) {
   const head = Buffer.alloc(13);
   head.writeUInt32BE(width, 0);
   head.writeUInt32BE(height, 4);
   head.set([8, depth === 4 ? 6 : 2, 0, 0, 0], 8);
-  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]), chunk('IHDR', head), chunk('IDAT', await deflate(data, {level: 4})), chunk('IEND', Buffer.alloc(0))]);
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]), chunk('IHDR', head), chunk('IDAT', packed), chunk('IEND', Buffer.alloc(0))]);
+}
+/** A small picture as a PNG at once: four bytes for each pixel, colours not multiplied. */
+export function still({data, width, height}) {
+  const rows = Buffer.alloc((4 * width + 1) * height);
+  for (let y = 0; y < height; y++) rows.set(data.subarray(4 * y * width, 4 * (y + 1) * width), (4 * width + 1) * y + 1);
+  return wrapped({depth: 4, width, height}, zlib.deflateSync(rows, {level: 1}));
 }
 const webp = ({data, width, height}, quality) => new Promise((resolve, reject) => {
   const p = spawn('ffmpeg', ['-nostdin', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgra', '-s', `${width}x${height}`, '-i', '-', '-frames:v', '1', '-c:v', 'libwebp', '-quality', String(quality), '-f', 'image2pipe', '-'], {windowsHide: true}), out = [];

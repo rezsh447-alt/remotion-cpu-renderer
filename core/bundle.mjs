@@ -31,7 +31,7 @@ const names = async (file) => {
 export async function bundle(source, resolveDir = HOME, name = 'program', entry = '', {webpackOverride} = {}) {
   const compat = (f) => path.join(ROOT, 'core/compat', f);
   // modules with large state (fonts) are shared with the renderer instead of copied into every program
-  const shared = {name: 'shared', setup: (b) => b.onResolve({filter: /(core\/(text|geom)|^\.\.\/(media|dom|fonts|react|remote|stage))\.mjs$/}, (a) => (a.path.startsWith('../') && !a.importer.startsWith(ROOT) ? undefined : {path: pathToFileURL(path.join(ROOT, 'core', path.basename(a.path))).href, external: true}))};
+  const shared = {name: 'shared', setup: (b) => b.onResolve({filter: /(core\/(text|geom)|^\.\.\/(media|dom|fonts|react|remote|stage|canvas|matrix))\.mjs$/}, (a) => (a.path.startsWith('../') && !a.importer.startsWith(ROOT) ? undefined : {path: pathToFileURL(path.join(ROOT, 'core', path.basename(a.path))).href, external: true}))};
   const geo = {name: 'geo', setup: (b) => b.onResolve({filter: /^d3-geo$/}, (a) => ({path: path.basename(a.importer) === 'geo.mjs' ? createRequire(import.meta.url).resolve('d3-geo') : compat('geo.mjs')}))};
   // a film's own files only define things, so whatever is not used is left out; the entry file calls registerRoot()
   const pure = {name: 'pure', setup: (b) => b.onResolve({filter: /^\./}, async (a) => {
