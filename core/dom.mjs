@@ -7,7 +7,7 @@ import {covered} from './space.mjs';
 import {parseHtml, styleOf, written} from './markup.mjs';
 import {fileOf, media} from './media.mjs';
 import {arrive, PLACE} from './remote.mjs';
-import {ImageBitmap, ImageData, moment, picture, webgl} from './stage.mjs';
+import {flat, ImageBitmap, ImageData, moment, picture, webgl} from './stage.mjs';
 import {Frame} from './svg.mjs';
 import {layout} from './text.mjs';
 
@@ -495,12 +495,13 @@ class Element {
   cancelVideoFrameCallback() { this[OWN].calls = []; }
   getContext(kind, wish) {
     const e = this[OWN];
-    if (e.localName !== 'canvas' || !/^(2d|bitmaprenderer|webgl2?|experimental-webgl)$/.test(kind)) lacks(`<${e.localName}>.getContext(${kind ? `'${kind}'` : ''})`);
+    if (e.localName !== 'canvas' || !/^(2d|bitmaprenderer|webgl2?|experimental-webgl|webgpu)$/.test(kind)) lacks(`<${e.localName}>.getContext(${kind ? `'${kind}'` : ''})`);
     if (kind === '2d' || kind === 'bitmaprenderer') {
       const Kind = kind === '2d' ? CanvasRenderingContext2D : ImageBitmapRenderingContext;
       return e.gl || (e.flat && !(e.flat instanceof Kind)) ? null : (e.flat ??= new Kind(e.me, wish, STUDIO));
     }
-    return e.flat ? null : (e.gl ??= webgl(e.me, wish, kind !== 'webgl2'));
+    const next = kind === 'webgpu';
+    return e.flat || (e.gl && !!e.gl.configure !== next) ? null : (e.gl ??= next ? flat(e.me) : webgl(e.me, wish, kind !== 'webgl2'));
   }
 }
 /** Colours multiplied by their transparency, and the way back. */

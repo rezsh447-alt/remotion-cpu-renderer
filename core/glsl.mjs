@@ -2,7 +2,7 @@
  *  its own; where the eight points go different ways, both ways are gone and a mask tells whom they are for. The functions that the
  *  result is made of stand in native/shade.rs. */
 
-const wrong = (what, line) => Object.assign(new Error(`${line ? `line ${line}: ` : ''}${what}`), {glsl: true});
+export const wrong = (what, line) => Object.assign(new Error(`${line ? `line ${line}: ` : ''}${what}`), {glsl: true});
 
 /* ---------------------------------------------------------------------------------------------------- directives and macros */
 
@@ -139,8 +139,8 @@ function preprocess(source) {
 /* ------------------------------------------------------------------------------------------------------------------------ types */
 
 /** b: f, i, u, b(ool), s(ampler) or v(oid); n: how many numbers; matrices have c columns of r numbers. */
-const TYPES = new Map(), type = (name, b, n, more) => TYPES.set(name, {name, b, n, ...more}).get(name);
-const VOID = type('void', 'v', 0), FLOAT = type('float', 'f', 1), INT = type('int', 'i', 1), UINT = type('uint', 'u', 1), BOOL = type('bool', 'b', 1);
+export const TYPES = new Map(), type = (name, b, n, more) => TYPES.set(name, {name, b, n, ...more}).get(name);
+export const VOID = type('void', 'v', 0), FLOAT = type('float', 'f', 1), INT = type('int', 'i', 1), UINT = type('uint', 'u', 1), BOOL = type('bool', 'b', 1);
 for (const n of [2, 3, 4]) {
   for (const [p, b] of [['', 'f'], ['i', 'i'], ['u', 'u'], ['b', 'b']]) type(`${p}vec${n}`, b, n);
   for (const r of [2, 3, 4]) type(n === r ? `mat${n}` : `mat${n}x${r}`, 'f', n * r, {c: n, r});
@@ -150,8 +150,8 @@ for (const [p, k] of [['', 'f'], ['i', 'i'], ['u', 'u']]) for (const [d, n] of [
   type(`${p}sampler${d}`, 's', 0, {dim: d, at: n, k, cmp: false});
   if (!p && d !== '3D') type(`sampler${d}Shadow`, 's', 0, {dim: d, at: n, k, cmp: true});
 }
-const ONE = {f: FLOAT, i: INT, u: UINT, b: BOOL}, VEC = {f: 'vec', i: 'ivec', u: 'uvec', b: 'bvec'}, vec = (b, n) => (n === 1 ? ONE[b] : TYPES.get(VEC[b] + n));
-const array = (of, len) => ({name: `${of.name}[${len}]`, of, len, n: of.n * len, b: of.b === 's' ? 's' : 'a'});
+export const ONE = {f: FLOAT, i: INT, u: UINT, b: BOOL}, VEC = {f: 'vec', i: 'ivec', u: 'uvec', b: 'bvec'}, vec = (b, n) => (n === 1 ? ONE[b] : TYPES.get(VEC[b] + n));
+export const array = (of, len) => ({name: `${of.name}[${len}]`, of, len, n: of.n * len, b: of.b === 's' ? 's' : 'a'});
 const LETTERS = ['xyzw', 'rgba', 'stpq'];
 
 /* ----------------------------------------------------------------------------------------------------------------------- reading */
@@ -502,14 +502,14 @@ class Reader {
 /* ----------------------------------------------------------------------------------------------------------------------- writing */
 
 // A number of a value: a name in the Rust code, {c} a constant, or {s} a whole number that is the same for all eight points.
-const real = (x) => (Number.isNaN(x) ? 'f32::NAN' : x === Infinity ? 'f32::INFINITY' : x === -Infinity ? 'f32::NEG_INFINITY' : `${Object.is(x, -0) ? '-0.0' : String(Math.fround(x))}f32`);
-const put = (x, b) => (typeof x === 'string' ? x : 's' in x ? `ki(${x.s})` : b === 'b' ? (x.c ? 'full()' : 'zero()') : b === 'f' ? `k(${real(x.c)})` : `ki(${x.c | 0})`);
-const known = (x) => typeof x === 'object' && 'c' in x;
-const C = (c) => ({c});
+export const real = (x) => (Number.isNaN(x) ? 'f32::NAN' : x === Infinity ? 'f32::INFINITY' : x === -Infinity ? 'f32::NEG_INFINITY' : `${Object.is(x, -0) ? '-0.0' : String(Math.fround(x))}f32`);
+export const put = (x, b) => (typeof x === 'string' ? x : 's' in x ? `ki(${x.s})` : b === 'b' ? (x.c ? 'full()' : 'zero()') : b === 'f' ? `k(${real(x.c)})` : `ki(${x.c | 0})`);
+export const known = (x) => typeof x === 'object' && 'c' in x;
+export const C = (c) => ({c});
 const OPS = {f: {'+': 'add', '-': 'sub', '*': 'mul', '/': 'div', '<': 'lt', '<=': 'le', '>': 'gt', '>=': 'ge', '==': 'eq', '!=': 'ne'}, i: {'+': 'iadd', '-': 'isub', '*': 'imul', '/': 'idiv', '%': 'imod', '<<': 'shl', '>>': 'shr', '&': 'and', '|': 'or', '^': 'xor', '<': 'ilt', '<=': 'ile', '>': 'igt', '>=': 'ige', '==': 'ieq', '!=': 'ine'}};
 OPS.u = {...OPS.i, '/': 'udiv', '%': 'umod', '>>': 'ushr', '<': 'ult', '<=': 'ule', '>': 'ugt', '>=': 'uge'};
 OPS.b = {'==': 'ieq', '!=': 'xor', '&&': 'and', '||': 'or', '^^': 'xor'};
-const COMPARE = new Set(['<', '<=', '>', '>=', '==', '!=']);
+export const COMPARE = new Set(['<', '<=', '>', '>=', '==', '!=']);
 const fold = (op, b, x, y) => {
   if (b === 'f') x = Math.fround(x), y = Math.fround(y);
   switch (op) {
@@ -551,7 +551,7 @@ function jumps(s) {
   return (s.jumps = r);
 }
 /** Calls `f` with every node of a tree. */
-function visit(n, f) {
+export function visit(n, f) {
   if (!n || typeof n !== 'object') return;
   if (Array.isArray(n)) return void n.forEach((q) => visit(q, f));
   if (n.k) f(n);
@@ -563,13 +563,13 @@ const size = (n) => {
   return c;
 };
 
-class Writer {
+export class Writer {
   constructor({globals, functions}, kind, version) {
-    Object.assign(this, {kind, version, functions, out: [], id: 0, scope: null, used: new Map(), state: [], uniforms: [], samplers: [], blocks: [], words: 0, ins: [], inWords: 0, outs: [], colors: [], kills: false, depth: false, flags: {}});
+    Object.assign(this, {kind, version, functions, out: [], id: 0, scope: null, used: new Map(), state: [], uniforms: [], samplers: [], blocks: [], words: 0, ins: [], inWords: 0, outs: [], colors: [], start: 'main', kills: false, depth: false, flags: {}});
     this.top = new Map();
     this.writes = new Set();
     visit(functions.map((f) => f.body), (n) => {
-      if (n.k === 'as' || n.k === 'inc') this.writes.add(root(n.a));
+      if (n.k === 'as' || n.k === 'inc' || n.k === '&') this.writes.add(root(n.a));
     });
     for (const g of globals) this.global(g);
   }
@@ -732,7 +732,8 @@ class Writer {
         return g.place.again ? this.ex(g.place.again, g.t) && {t: g.t, value: this.ex(g.place.again).v} : g.place;
       }
       case '.': {
-        const p = this.place(n.a), {t} = p;
+        const p = this.whole(this.place(n.a)), {t} = p;
+        if (p.root?.kind === 'b') return this.inner(p, n);
         if (t.fields) {
           const f = t.fields.find((q) => q.name === n.name);
           if (!f) this.fail(`${t.name} has no '${n.name}'`, n);
@@ -744,7 +745,9 @@ class Writer {
         return p.value ? {t: vt, value: pick.map((i) => p.value[i])} : {...p, t: vt, at: pick.map((i) => p.at[i])};
       }
       case '[': {
-        const p = this.place(n.a), {t} = p, i = this.ex(n.i).v[0], of = t.of ?? (t.c ? vec('f', t.r) : ONE[t.b]), len = t.len ?? t.c ?? t.n;
+        const p = this.whole(this.place(n.a)), {t} = p, i = this.ex(n.i).v[0];
+        if (p.root?.kind === 'b') return this.inner(p, n, i);
+        const of = t.of ?? (t.c ? vec('f', t.r) : ONE[t.b]), len = t.len ?? t.c ?? t.n;
         if (known(i)) {
           const at = Math.min(Math.max(i.c, 0), len - 1);
           return p.sampler !== undefined ? {t: of, sampler: p.sampler + at} : this.part(p, of, at * of.n);
@@ -761,21 +764,35 @@ class Writer {
       default: return {t: null, value: null, ...this.valued(n)};
     }
   }
+  /* what WGSL does in another way (see wgsl.mjs) */
+  /** What a pointer points to. */
+  whole(p) {
+    return p;
+  }
+  /** Values that belong together, all of one kind. */
+  meet(...list) {
+    return list;
+  }
+  /** A value as the kind that is wanted. */
+  fit(e) {
+    return e;
+  }
   valued(n) {
     const e = this.ex(n);
-    return e.sampler !== undefined ? e : {t: e.t, value: e.v};
+    return e.sampler !== undefined || e.ref || e.res ? e : {t: e.t, value: e.v, soft: e.soft};
   }
   part(p, t, at) {
     return p.value ? {t, value: p.value.slice(at, at + t.n)} : {...p, t, at: p.at.slice(at, at + t.n)};
   }
   load(p) {
-    if (p.value) return {t: p.t, v: p.value};
-    if (p.sampler !== undefined) return p;
+    if (p.value) return {t: p.t, v: p.value, soft: p.soft};
+    if (p.sampler !== undefined || p.ref || p.res) return p;
+    if (p.root.kind === 'b') return this.recall(p);
     const {root: r, at, dyn} = p, b = base(p.t);
     const v = at.map((i) => {
       if (r.kind === 'v') {
         // one number of a vector that is chosen by its place
-        if (dyn) return this.let(r.names.reduceRight((rest, q, j) => (rest ? `sel(ieq(${dyn},ki(${j - at[0]})),${q},${rest})` : q), ''));
+        if (dyn) return this.let(r.names.reduceRight((rest, q, j) => (rest ? `sel(ieq(${dyn},ki(${j - i})),${q},${rest})` : q), ''));
         return r.names[i];
       }
       if (dyn) {
@@ -791,6 +808,7 @@ class Writer {
   }
   /** Writes a value to where only some of the eight points may want it. */
   store(p, v, n) {
+    if (p.root?.kind === 'b') return this.keep(p, v, n);
     if (!p.root || !['v', 'm', 'g'].includes(p.root.kind) || p.root.fixed) this.fail('this cannot be written to', n);
     const {root: r, at, dyn} = p, b = base(p.t), free = r.mask === this.m, w = v.map((x) => put(x, b));
     // a.xy = a.yx: read before it is written
@@ -886,8 +904,8 @@ class Writer {
         if (n.op === '+' || n.op === '-') {
           const left = n.a.k === 'bin' && n.a.op === '*', right = n.b.k === 'bin' && n.b.op === '*';
           if (left || right) {
-            const m = left ? n.a : n.b, p = left ? null : this.ex(n.a), a = this.ex(m.a), b = this.ex(m.b), o = p ?? this.ex(n.b);
-            if (a.t.b === 'f' && !a.t.of && !((a.t.c || b.t.c) && a.t.n > 1 && b.t.n > 1)) {
+            const m = left ? n.a : n.b, p = left ? null : this.ex(n.a), a_ = this.ex(m.a), b_ = this.ex(m.b), [a, b, o] = this.meet(a_, b_, p ?? this.ex(n.b));
+            if (a.t.b === 'f' && !(a.soft && b.soft && o.soft) && !a.t.of && !((a.t.c || b.t.c) && a.t.n > 1 && b.t.n > 1)) {
               const t = [a.t, b.t, o.t].reduce((p1, q) => (q.n > p1.n ? q : p1));
               if ([a, b, o].some((q) => q.t.n > 1 && q.t.n !== t.n)) this.fail(`${a.t.name} * ${b.t.name} ${n.op} ${o.t.name}`, n);
               return this.each(t, (x, y, z) => this.fma(x, y, z, n.op === '+' ? 1 : left ? -1 : -2), a, b, o);
@@ -920,15 +938,16 @@ class Writer {
         return this.each(a.t, (x, y) => (known(x) && known(y) && x.c === y.c ? x : this.let(`sel(${d},${put(x, base(a.t))},${put(y, base(a.t))})`)), a, b);
       }
       case 'as': {
-        const p = this.place(n.a);
+        const p = this.whole(this.place(n.a));
         let v = this.ex(n.b);
         if (n.op !== '=') v = this.binary(n.op.slice(0, -1), this.load(p), v, n);
+        v = this.fit(v, p.t, n);
         if (v.t.name !== p.t.name) this.fail(`${p.t.name} = ${v.t.name}`, n);
         this.store(p, v.v, n);
         return v;
       }
       case 'inc': {
-        const p = this.place(n.a), before = this.load(p), v = this.binary(n.op, n.after ? {t: before.t, v: before.v.map((x) => (typeof x === 'string' && !/^t/.test(x) ? this.let(x) : x))} : before, {t: ONE[p.t.b], v: [C(1)]}, n);
+        const p = this.whole(this.place(n.a)), before = this.load(p), v = this.binary(n.op, n.after ? {t: before.t, v: before.v.map((x) => (typeof x === 'string' && !/^t/.test(x) ? this.let(x) : x))} : before, {t: ONE[p.t.b], v: [C(1)]}, n);
         this.store(p, v.v, n);
         return n.after ? before : v;
       }
@@ -1097,7 +1116,7 @@ class Writer {
       }
       case 'return': {
         if (s.e) this.check(s.e);
-        const e = s.e && this.ex(s.e), {fn} = this;
+        const {fn} = this, e = s.e && this.fit(this.ex(s.e), fn.f.t, s);
         if (e && e.t.name !== fn.f.t.name) this.fail(`${fn.f.t.name} ${fn.f.name}() returns ${e.t.name}`, s);
         if (fn.simple) fn.value = e?.v ?? [];
         else {
@@ -1124,7 +1143,7 @@ class Writer {
   /** {name, list: the values of the counter} of a loop that is always gone in the same way. */
   counted(s) {
     const v = s.init?.k === 'decl' && s.init.vars.length === 1 ? s.init.vars[0] : null;
-    if (!v?.init || v.t !== INT || !s.c || !s.step || s.last) return null;
+    if (!v?.init || (v.t !== INT && v.t !== UINT) || !s.c || !s.step || s.last) return null;
     let writes = false;
     visit(s.body, (n) => {
       if ((n.k === 'as' || n.k === 'inc') && root(n.a) === v.name) writes = true;
@@ -1144,7 +1163,7 @@ class Writer {
       list.push(i);
       if (list.length > 65536) return null;
     }
-    return {name: v.name, from, by, list};
+    return {name: v.name, t: v.t, from, by, list};
   }
   loop(s) {
     const {scope, m, brk, cont} = this, c = this.counted(s), j = jumps(s.body);
@@ -1171,7 +1190,7 @@ class Writer {
       if (j) this.line(`let mut ${lm}=${m};`);
       if (c.list.length <= 32 && c.list.length * size(s.body) <= 6000) {
         for (const i of c.list) {
-          this.scope.names.set(c.name, {t: INT, value: [C(i)]});
+          this.scope.names.set(c.name, {t: c.t, value: [C(i)]});
           if (j) this.line(`if any(${lm}){`);
           round();
           if (j) this.line('}');
@@ -1180,7 +1199,7 @@ class Writer {
         const i = `i${this.id++}`;
         this.line(`for ${i} in 0..${c.list.length}i32{`);
         if (j) this.line(`if !any(${lm}){break;}`);
-        this.scope.names.set(c.name, {t: INT, value: [{s: `(${c.from}+${i}*${c.by})`}]});
+        this.scope.names.set(c.name, {t: c.t, value: [{s: `(${c.from}+${i}*${c.by})`}]});
         round();
         this.line('}');
       }
@@ -1210,6 +1229,12 @@ class Writer {
         this.scope = before;
         this.m = m;
       }
+      if (s.after) {
+        const {brk: before} = this;
+        this.brk = lm;
+        this.under(this.let(lm), () => this.st(s.after));
+        this.brk = before;
+      }
       if (s.step) {
         this.check(s.step, true);
         this.m = this.let(lm);
@@ -1227,10 +1252,10 @@ class Writer {
   function(f) {
     let w = this.used.get(f);
     if (w) return w;
-    w = {f, name: `f${this.used.size}_${f.name}`, text: '', writes: new Set()};
+    w = {f, name: `f${this.used.size}_${f.name.replace(/\W/g, '')}`, waits: this.waits?.(f) ? '.await' : '', text: '', writes: new Set()};
     this.used.set(f, w);
     visit(f.body, (n) => {
-      if (n.k === 'as' || n.k === 'inc') w.writes.add(root(n.a));
+      if (n.k === 'as' || n.k === 'inc' || n.k === '&') w.writes.add(root(n.a));
       if (n.k === 'call' && !n.t) for (const q of this.functions) if (q.name === n.name) q.params.forEach((p, i) => p.way !== 'in' && n.args[i] && w.writes.add(root(n.args[i])));
     });
     const kept = {out: this.out, scope: this.scope, m: this.m, fn: this.fn, brk: this.brk, cont: this.cont, careful: this.careful};
@@ -1241,6 +1266,7 @@ class Writer {
     w.simple = returns === 0 || (returns === 1 && last.k === 'return');
     const params = [];
     f.params.forEach((p, i) => {
+      if (this.given?.(f, p, i, params)) return;
       if (p.t.b === 's') {
         params.push(`a${i}:&Tex`);
         this.scope.names.set(p.name, {t: p.t, sampler: -1, text: `a${i}`});
@@ -1253,7 +1279,7 @@ class Writer {
       }
       this.declare(p.name, p.t, p.way === 'out' ? null : Array.from({length: p.t.n}, (_, j) => `a${i}[${j}]`), false);
     });
-    const comes = f.params.filter((p) => p.way !== 'in' && p.t.b !== 's'), n = f.t.n + comes.reduce((a, p) => a + p.t.n, 0), places = comes.map((p) => this.scope.names.get(p.name));
+    const comes = f.params.filter((p) => (p.way === 'out' || p.way === 'inout') && p.t.b !== 's'), n = f.t.n + comes.reduce((a, p) => a + p.t.n, 0), places = comes.map((p) => this.whole(this.scope.names.get(p.name)));
     if (!w.simple) {
       this.line('let mut rm=zero();');
       for (let i = 0; i < f.t.n; i++) this.line(`let mut r${i}=zero();`);
@@ -1262,16 +1288,20 @@ class Writer {
     this.list(list);
     this.careful = false;
     const back = [...(w.simple ? (w.value ?? []).map((x, i) => put(x, bases(f.t)[i])) : Array.from({length: f.t.n}, (_, i) => `r${i}`)), ...places.flatMap((p) => this.load(p).v)];
-    w.text = `#[inline]\nunsafe fn ${w.name}(e:&Env,g:&mut G,m:F${params.map((p) => `,${p}`).join('')})->[F;${n}]{\n${this.out.join('\n')}\n[${back.join(',')}]\n}\n`;
+    w.text = `#[inline]\n${w.waits ? 'async ' : ''}unsafe fn ${w.name}(e:&Env,g:&mut G,m:F${params.map((p) => `,${p}`).join('')})->[F;${n}]{\n${this.out.join('\n')}\n[${back.join(',')}]\n}\n`;
     Object.assign(this, kept);
     return w;
   }
 
+  /** What is called from outside. */
+  frame(inside) {
+    return `#[no_mangle]\npub unsafe extern "C" fn run(e:&Env,o:*mut F){\n${inside}\n}\n`;
+  }
   /** The whole shader. */
   shader() {
     // what comes in: for a fragment its place, its side, the place in a point and who is here; for a vertex its number and that of its copy
     this.first = this.kind === 'fragment' ? 8 : 2;
-    const main = this.functions.find((f) => f.name === 'main' && !f.params.length);
+    const main = this.functions.find((f) => f.name === this.start && !f.params.length);
     if (!main) throw wrong('there is no main()');
     const w = this.function(main);
     // the values that global variables begin with
@@ -1296,7 +1326,7 @@ class Writer {
         for (let q = 0; q < 4; q++) at(2 + 4 * this.colors.length + q, q < n ? `g.${o.field}[${i * n + q}]` : q === 3 ? 'k(1f32)' : 'zero()');
         this.colors.push({location: o.location + i, b: (o.t.of ?? o.t).b});
       }
-    } else {
+    } else if (this.kind === 'vertex') {
       const position = named('position'), dot = named('size');
       for (let i = 0; i < 4; i++) end.push(`*o.add(${i})=${position ? `g.${position.field}[${i}]` : 'zero()'};`);
       end.push(`*o.add(4)=${dot ? `g.${dot.field}[0]` : 'k(1f32)'};`);
@@ -1317,30 +1347,26 @@ class Writer {
 extern crate shade;
 use shade::*;
 ${tables.map((s) => `static ${s.name}:[u32;${s.table.length}]=[${s.table.map((x) => bitsOf(x, s.b)).join(',')}];\n`).join('')}struct G{kill:F,${fields.map((s) => `${s.name}:[F;${s.n}]`).join(',')}}
-${[...this.used.values()].map((q) => q.text).join('')}#[no_mangle]
-pub unsafe extern "C" fn run(e:&Env,o:*mut F){
-let m=${this.kind === 'fragment' ? 'inn(e,7)' : 'full()'};let top=m;
+${[...this.used.values()].map((q) => q.text).join('')}${this.frame(`let m=${this.kind === 'vertex' ? 'full()' : 'inn(e,7)'};let top=m;
 let mut gl=G{kill:zero(),${fields.map((s) => `${s.name}:[zero();${s.n}]`).join(',')}};let g=&mut gl;
 ${begin.join('\n')}
-${w.name}(e,g,m);
-${end.join('\n')}
-}
-`;
+${w.name}(e,g,m)${w.waits};
+${end.join('\n')}`, w)}`;
     return {rust: text, words: this.words, uniforms: this.uniforms, samplers: this.samplers, blocks: this.blocks, ins: this.ins, inWords: this.inWords, outs, colors: this.colors, kills: this.kills, depth: this.depth, size: this.kind === 'vertex' && !!named('size'), flags: this.flags};
   }
 }
-const root = (n) => {
-  while (n && (n.k === '.' || n.k === '[')) n = n.a;
+export const root = (n) => {
+  while (n && (n.k === '.' || n.k === '[' || n.k === '&' || n.k === 'at')) n = n.a;
   return n?.k === 'id' ? n.name : null;
 };
 /** What a type is made of, number by number. */
-const bases = (t) => (t.b3 ??= t.fields ? t.fields.flatMap((f) => bases(f.t)) : t.of ? Array.from({length: t.len}, () => bases(t.of)).flat() : Array(t.n).fill(t.b));
-const base = (t) => bases(t)[0] ?? 'f';
+export const bases = (t) => (t.b3 ??= t.fields ? t.fields.flatMap((f) => bases(f.t)) : t.of ? Array.from({length: t.len}, () => bases(t.of)).flat() : Array(t.n).fill(t.b));
+export const base = (t) => bases(t)[0] ?? 'f';
 /** True when an expression does more than give a value, or costs much. */
 const acts = (n, w) => {
   let r = false;
   visit(n, (q) => {
-    if (q.k === 'as' || q.k === 'inc' || (q.k === 'call' && !q.t && (/^tex/.test(q.name) || w.functions.some((f) => f.name === q.name)))) r = true;
+    if (q.k === 'as' || q.k === 'inc' || (q.k === 'call' && !q.t && (/^(tex|atomic)/.test(q.name) || w.functions.some((f) => f.name === q.name)))) r = true;
   });
   return r;
 };
@@ -1400,7 +1426,7 @@ const det = (w, m, n) => {
   }
   return s;
 };
-const BUILTIN = {
+export const BUILTIN = {
   __proto__: null,
   radians([a]) {
     return this.each(a.t, (x) => this.op('*', 'f', x, C(Math.fround(Math.PI / 180))), a);

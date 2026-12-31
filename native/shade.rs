@@ -220,11 +220,15 @@ pub struct Tex {
     pub mag: i32, pub min: i32, pub mip: i32,
     /// 0, or how a depth is compared: 1 never, 2 <, 3 =, 4 <=, 5 >, 6 !=, 7 >=, 8 always
     pub cmp: i32,
-    pub aniso: f32, pub lod: [f32; 2], pub off: [i32; 16],
+    pub aniso: f32, pub lod: [f32; 2], pub off: [i32; 16], pub samples: i32,
 }
+/// Memory that a shader reads and writes by itself: words, and how many of them.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Buf { pub p: *mut u32, pub n: u32 }
 /// What a shader gets: its numbers, what comes in for the eight points, and its pictures.
 #[repr(C)]
-pub struct Env { pub u: *const f32, pub i: *const F, pub t: *const Tex }
+pub struct Env { pub u: *const f32, pub i: *const F, pub t: *const Tex, pub b: *const Buf }
 
 pub type C4 = [F; 4];
 #[inline(always)] pub unsafe fn un(e: &Env, n: usize) -> F { unsafe { k(*e.u.add(n)) } }
@@ -420,3 +424,103 @@ pub unsafe fn at(p: *const f32, wide: bool, i: F, k_: i32) -> F {
 /// Writes one number to a place of its own for each of the eight.
 #[inline(always)]
 pub unsafe fn put(p: *mut F, i: F, k_: i32, m: F, v: F) { let (i, v, m) = (arr(i), arr(v), bits(m)); for n in 0..8 { if m >> n & 1 == 1 { unsafe { *(p.offset((i[n].to_bits() as i32 + k_) as isize) as *mut f32).add(n) = v[n]; } } } }
+
+/* ------------------------------------------------------------------------------------------------------------------------ WebGPU */
+
+/// A word of buffer `s` that is the same for all eight; beyond its end is nothing.
+#[inline(always)] pub unsafe fn bu(e: &Env, s: usize, i: i32) -> F { unsafe { let b = &*e.b.add(s); if (i as u32) < b.n { ki(*b.p.add(i as usize) as i32) } else { zero() } } }
+/// A word for each of the eight.
+#[inline(always)] pub unsafe fn bg(e: &Env, s: usize, i: F) -> F { unsafe { let b = &*e.b.add(s); if b.n == 0 { return zero(); } gather(b.p as *const u8, umin(i, ki(b.n as i32 - 1))) } }
+#[inline(always)] pub unsafe fn bs(e: &Env, s: usize, i: F, m: F, v: F) { unsafe { let b = &*e.b.add(s); let (i, v, m) = (arr(i), arr(v), bits(m)); for n in 0..8 { let w = i[n].to_bits(); if m >> n & 1 == 1 && w < b.n { *b.p.add(w as usize) = v[n].to_bits(); } } } }
+/// How many elements of `step` words there are from word `from` on.
+#[inline(always)] pub unsafe fn bl(e: &Env, s: usize, from: i32, step: i32) -> i32 { unsafe { ((*e.b.add(s)).n as i32 - from).max(0) / step } }
+/// Atomic functions, one of the eight after the other: + - & | ^ min max, the same for signed numbers, a new value, one that is only read.
+#[inline(always)]
+pub unsafe fn ba<const OP: u32>(e: &Env, s: usize, i: F, m: F, v: F) -> F {
+    use core::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
+    unsafe {
+        let b = &*e.b.add(s); let (i, v, m) = (arr(i), arr(v), bits(m)); let mut out = [0f32; 8];
+        for n in 0..8 {
+            let (w, v) = (i[n].to_bits(), v[n].to_bits()); if m >> n & 1 == 0 || w >= b.n { continue; }
+            let (a, z) = (AtomicU32::from_ptr(b.p.add(w as usize)), AtomicI32::from_ptr(b.p.add(w as usize) as *mut i32));
+            out[n] = f32::from_bits(match OP {
+                0 => a.fetch_add(v, SeqCst), 1 => a.fetch_sub(v, SeqCst), 2 => a.fetch_and(v, SeqCst), 3 => a.fetch_or(v, SeqCst), 4 => a.fetch_xor(v, SeqCst), 5 => a.fetch_min(v, SeqCst), 6 => a.fetch_max(v, SeqCst),
+                7 => z.fetch_min(v as i32, SeqCst) as u32, 8 => z.fetch_max(v as i32, SeqCst) as u32, 9 => a.swap(v, SeqCst), _ => a.load(SeqCst),
+            });
+        }
+        of(out)
+    }
+}
+/// atomicCompareExchangeWeak(): what was there, and who has changed it
+#[inline(always)]
+pub unsafe fn bx(e: &Env, s: usize, i: F, m: F, old: F, new: F) -> [F; 2] {
+    use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    unsafe {
+        let b = &*e.b.add(s); let (i, old, new, m) = (arr(i), arr(old), arr(new), bits(m)); let (mut was, mut did) = ([0f32; 8], [0f32; 8]);
+        for n in 0..8 {
+            let w = i[n].to_bits(); if m >> n & 1 == 0 || w >= b.n { continue; }
+            let r = AtomicU32::from_ptr(b.p.add(w as usize)).compare_exchange(old[n].to_bits(), new[n].to_bits(), SeqCst, SeqCst);
+            (was[n], did[n]) = (f32::from_bits(r.unwrap_or_else(|v| v)), f32::from_bits(if r.is_ok() { !0 } else { 0 }));
+        }
+        [of(was), of(did)]
+    }
+}
+/// Where all of a workgroup wait for each other.
+pub struct Pause(bool);
+pub fn pause() -> Pause { Pause(false) }
+impl core::future::Future for Pause {
+    type Output = ();
+    fn poll(mut self: core::pin::Pin<&mut Self>, _: &mut core::task::Context) -> core::task::Poll<()> { if self.0 { core::task::Poll::Ready(()) } else { self.0 = true; core::task::Poll::Pending } }
+}
+/// Goes on with all of them in turn until each has come to its end.
+pub fn together<T: core::future::Future<Output = ()>>(mut all: Vec<core::pin::Pin<Box<T>>>) { let mut c = core::task::Context::from_waker(core::task::Waker::noop()); while !all.is_empty() { all.retain_mut(|f| f.as_mut().poll(&mut c).is_pending()); } }
+
+/// textureGather(): number `c` of the four texels around
+#[inline(never)]
+pub unsafe fn texq(t: &Tex, p: &[F; 3], c: usize) -> C4 {
+    unsafe {
+        let p = place(t, *p); let (x0, x1, _) = around(t.wrap[0], p[0], ki(t.w)); let (y0, y1, _) = around(t.wrap[1], p[1], ki(t.h)); let get = |x: F, y: F| texf(t, x, y, p[2], zero())[c];
+        [get(x0, y1), get(x1, y1), get(x1, y0), get(x0, y0)]
+    }
+}
+/// textureGatherCompare()
+#[inline(never)]
+pub unsafe fn texp(t: &Tex, p: &[F; 3], r: F) -> C4 {
+    unsafe { texq(t, p, 0).map(|d| and(k(1.0), match t.cmp { 1 => zero(), 2 => lt(r, d), 3 => eq(r, d), 4 => le(r, d), 5 => gt(r, d), 6 => ne(r, d), 7 => ge(r, d), _ => full() })) }
+}
+/// One sample of a picture with several
+#[inline(never)]
+pub unsafe fn texm(t: &Tex, x: F, y: F, s: F) -> C4 {
+    unsafe {
+        let one = ki(1); let inside = |a: F, n: i32| arr(imin(imax(a, zero()), isub(ki(n), one))); let (x, y, s) = (inside(x, t.w), inside(y, t.h), inside(s, t.samples)); let wide = (t.w as usize).div_ceil(32);
+        let at = of(core::array::from_fn(|i| {
+            let (x, y, s) = (x[i].to_bits() as usize, y[i].to_bits() as usize, s[i].to_bits() as usize); let (px, py) = (x % 32, y % 32);
+            f32::from_bits((((y / 32 * wide + x / 32) * t.samples as usize + s) * 1024 + (py / 2 * 8 + px / 4) * 8 + px % 4 / 2 * 4 + py % 2 * 2 + px % 2) as u32)
+        }));
+        match t.kind { BYTES => texel::<BYTES>(t, at), SRGB => texel::<SRGB>(t, at), HALVES => texel::<HALVES>(t, at), ONE => texel::<ONE>(t, at), _ => texel::<FULLS>(t, at) }
+    }
+}
+/// textureStore()
+#[inline(never)]
+pub unsafe fn texw(t: &Tex, x: F, y: F, z: F, m: F, v: &C4) {
+    unsafe {
+        let m = bits(and(m, and(and(ult(x, ki(t.w)), ult(y, ki(t.h))), ult(z, ki(t.d))))); let at = arr(iadd(ki(t.off[0]), iadd(imul(iadd(imul(z, ki(t.h)), y), ki(t.w)), x))); let p = t.data as *mut u8;
+        let small = |c: F| ftoi(fma(clamp(c, zero(), k(1.0)), k(255.0), k(0.5)));
+        match t.kind {
+            BYTES | SRGB => { let c = v.map(small); let c = arr(or(or(c[0], shli::<8>(c[1])), or(shli::<16>(c[2]), shli::<24>(c[3])))); for n in 0..8 { if m >> n & 1 == 1 { *(p as *mut f32).add(at[n].to_bits() as usize) = c[n]; } } }
+            HALVES => { let c = v.map(|c| arr(unhalf(c))); for n in 0..8 { if m >> n & 1 == 1 { let q = (p as *mut u16).add(4 * at[n].to_bits() as usize); for i in 0..4 { *q.add(i) = c[i][n].to_bits() as u16; } } } }
+            ONE => { let c = arr(v[0]); for n in 0..8 { if m >> n & 1 == 1 { *(p as *mut f32).add(at[n].to_bits() as usize) = c[n]; } } }
+            _ => { let c = v.map(arr); for n in 0..8 { if m >> n & 1 == 1 { let q = (p as *mut f32).add(4 * at[n].to_bits() as usize); for i in 0..4 { *q.add(i) = c[i][n]; } } } }
+        }
+    }
+}
+/// Numbers as whole ones, as WGSL has it: what is too large becomes the largest.
+#[inline(always)] pub fn toi(a: F) -> F { ftoi(clamp(a, k(-2147483648.0), k(2147483520.0))) }
+#[inline(always)] pub fn tou(a: F) -> F { ftou(clamp(a, zero(), k(4294967040.0))) }
+#[inline(always)] pub fn sdiv(a: F, b: F) -> F { each(a, b, |a, b| if b == 0 { a } else { a.wrapping_div(b) }) }
+#[inline(always)] pub fn wdiv(a: F, b: F) -> F { each(a, b, |a, b| (a as u32).checked_div(b as u32).unwrap_or(a as u32) as i32) }
+macro_rules! word { ($($name:ident = $f:expr;)*) => { $(pub fn $name(a: F) -> F { of(arr(a).map(|v| { let f: fn(u32) -> u32 = $f; f32::from_bits(f(v.to_bits())) })) })* } }
+word! { ones = |v| v.count_ones(); lead = |v| v.leading_zeros(); trail = |v| v.trailing_zeros(); turned = |v| v.reverse_bits(); low = |v| if v == 0 { !0 } else { v.trailing_zeros() }; high = |v| if v == 0 { !0 } else { 31 - v.leading_zeros() }; shigh = |v| { let v = if (v as i32) < 0 { !v } else { v }; if v == 0 { !0 } else { 31 - v.leading_zeros() } }; }
+/// frexp(): a number as a fraction from 0.5 to 1 and a power of two
+pub fn frexp(a: F) -> [F; 2] { let one = |v: f32| { if v == 0.0 || !v.is_finite() { return (v, 0); } let (v, e) = if v.abs() < f32::MIN_POSITIVE { (v * 16777216.0, -24) } else { (v, 0) }; let b = v.to_bits(); (f32::from_bits(b & 0x807f_ffff | 0x3f00_0000), (b >> 23 & 255) as i32 - 126 + e) }; let a = arr(a).map(one); [of(a.map(|v| v.0)), of(a.map(|v| f32::from_bits(v.1 as u32)))] }
+pub fn ldexp(a: F, e: F) -> F { let e = imin(imax(e, ki(-252)), ki(254)); let h = shri::<1>(e); mul(mul(a, shli::<23>(iadd(h, ki(127)))), shli::<23>(iadd(isub(e, h), ki(127)))) }

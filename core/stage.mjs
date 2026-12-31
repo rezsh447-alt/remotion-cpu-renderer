@@ -4,10 +4,11 @@ import path from 'node:path';
 import {gl} from '../native/build.mjs';
 import {doors, PROCESSOR, verdict, way} from './card.mjs';
 import {Context, kinds} from './gl.mjs';
+import {GPU, GPUCanvasContext, names} from './gpu.mjs';
 import {frameAt, media, seekTo} from './media.mjs';
 import {lose} from './remote.mjs';
 
-export {kinds};
+export {kinds, names};
 const SHADERS = path.join(process.cwd(), 'node_modules', '.cache', 'remotion-cpu-renderer', 'shaders');
 
 /* ------------------------------------------------------------------------------------------------------------- who draws */
@@ -78,7 +79,10 @@ export function processor() {
 
 /* ------------------------------------------------------------------------------------------------------------ the contexts */
 
-const open = new Set(), gone = new FinalizationRegistry(({native, me}) => native.shut(me));
+const open = new Set(), gone = new FinalizationRegistry((r) => {
+  r.native.shut(r.me);
+  if (!r.lacks.size) open.delete(r);
+});
 /** What the contexts of this film have asked for that is not drawn: it is missing in every frame from then on. */
 export const lacking = () => [...new Set([...open].flatMap((r) => [...r.lacks]))];
 /** The context of a canvas. */
@@ -91,22 +95,34 @@ export function webgl(canvas, wish, old) {
     return stand(who, canvas, wish, old);
   }
 }
-function stand(native, canvas, wish, old) {
-  const lacks = new Set(), c = new Context(canvas, wish, {native, lack: (what) => void lacks.add(what), pixels: (q) => {
-    const p = q === null || q === undefined ? null : q.bitmap ? q.bitmap() : q;
-    if (p?.data && !p.data.BYTES_PER_ELEMENT) throw new TypeError('This is no picture');
-    return p && {data: p.data, w: p.width, h: p.height, flat: p instanceof ImageBitmap};
-  }}, old), record = {lacks, native, me: c.me, end: () => {
+const stand = (native, canvas, wish, old) => hold(native, (tools) => new Context(canvas, wish, tools, old));
+const pixels = (q) => {
+  const p = q === null || q === undefined ? null : q.bitmap ? q.bitmap() : q;
+  if (p?.data && !p.data.BYTES_PER_ELEMENT) throw new TypeError('This is no picture');
+  return p && {data: p.data, w: p.width, h: p.height, flat: p instanceof ImageBitmap};
+};
+/** Makes something that draws and keeps it until it is closed, the film ends or nobody has it any more. */
+function hold(native, make) {
+  const lacks = new Set(), record = {lacks, native, end: () => {
     if (!open.delete(record)) return;
-    gone.unregister(c);
-    native.shut(c.me);
-  }};
-  c.end = record.end;
+    gone.unregister(record);
+    native.shut(record.me);
+  }}, c = make({native, pixels, lack: (what) => {
+    // what a graphics card is not asked for here, the processor may be able to do
+    if (native.card && wanted !== 'on') fault ??= what;
+    else lacks.add(what);
+  }}), tape = c.tape ?? c;
+  record.me = tape.me;
+  tape.end = record.end;
   used = native.name;
   open.add(record);
-  gone.register(c, record, c);
+  gone.register(c, record, record);
   return c;
 }
+/** navigator.gpu: its devices draw on the processor. */
+export const gpu = new GPU((make) => hold(who && !who.card ? who : processor(), make), () => drawer().card);
+/** The context of a canvas for it. */
+export const flat = (canvas) => new GPUCanvasContext(canvas);
 /** Another film begins. */
 export const clear = () => {
   for (const r of [...open]) r.end();

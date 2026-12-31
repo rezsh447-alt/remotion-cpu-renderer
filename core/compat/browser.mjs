@@ -6,7 +6,7 @@ import {Font, rule} from '../fonts.mjs';
 import {DOMMatrix, DOMMatrixReadOnly, DOMPoint, DOMRect} from '../matrix.mjs';
 import {pcm} from '../media.mjs';
 import {PLACE, Waiting} from '../remote.mjs';
-import {bitmap, ImageBitmap, ImageData, kinds} from '../stage.mjs';
+import {bitmap, gpu, ImageBitmap, ImageData, kinds, names} from '../stage.mjs';
 import {browser_, dir_, fetch_, view_} from './remotion.mjs';
 import {Worker, XMLHttpRequest} from './worker.mjs';
 
@@ -121,6 +121,9 @@ Object.defineProperty(OffscreenCanvas, Symbol.hasInstance, {value: () => false})
 HTMLVideoElement.prototype.requestVideoFrameCallback = nothing;
 const {WebGL2RenderingContext, WebGLRenderingContext, WebGLProgram, WebGLShader, WebGLBuffer, WebGLTexture, WebGLFramebuffer, WebGLRenderbuffer, WebGLUniformLocation, WebGLVertexArrayObject, WebGLSampler, WebGLSync, WebGLQuery, WebGLTransformFeedback} = kinds;
 export {WebGL2RenderingContext, WebGLRenderingContext};
+export const {GPU, GPUAdapter, GPUAdapterInfo, GPUBindGroup, GPUBindGroupLayout, GPUBuffer, GPUBufferUsage, GPUCanvasContext, GPUColorWrite, GPUCommandBuffer, GPUCommandEncoder, GPUCompilationInfo, GPUCompilationMessage, GPUComputePassEncoder, GPUComputePipeline, GPUDevice, GPUDeviceLostInfo, GPUError, GPUExternalTexture, GPUInternalError, GPUMapMode, GPUOutOfMemoryError, GPUPipelineError, GPUPipelineLayout, GPUQuerySet, GPUQueue, GPURenderBundle, GPURenderBundleEncoder, GPURenderPassEncoder, GPURenderPipeline, GPUSampler, GPUShaderModule, GPUShaderStage, GPUSupportedFeatures, GPUSupportedLimits, GPUTexture, GPUTextureUsage, GPUTextureView, GPUUncapturedErrorEvent, GPUValidationError} = names;
+/** What Node says of itself, and the way to a graphics card. */
+export const navigator = new Proxy(globalThis.navigator ?? {}, {get: (o, k) => (k === 'gpu' ? gpu : Reflect.get(o, k, o)), has: (o, k) => k === 'gpu' || k in o});
 /** A request may name a file of the project. */
 export class Request extends globalThis.Request {
   constructor(input, init) { super(typeof input === 'string' && !/^[a-z][a-z\d+.-]*:/i.test(input) ? new URL(input, place) : input, init); }
@@ -128,7 +131,7 @@ export class Request extends globalThis.Request {
 /** Events that something in a film makes and sends itself. */
 const event = (name) => ({[name]: class extends Event { constructor(type, init = {}) { super(type, init); for (const [k, v] of Object.entries(init)) if (!(k in this)) this[k] = v; } }}[name]);
 export const ProgressEvent = event('ProgressEvent'), UIEvent = event('UIEvent'), MouseEvent = event('MouseEvent'), PointerEvent = event('PointerEvent'), KeyboardEvent = event('KeyboardEvent');
-const MORE = {ProgressEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, matchMedia, getComputedStyle, createImageBitmap, screen, OffscreenCanvas, HTMLElement, SVGElement, Element, HTMLCanvasElement, HTMLVideoElement, HTMLDivElement, HTMLImageElement, ...kinds, CanvasGradient, CanvasPattern, CanvasRenderingContext2D, DOMMatrix, DOMMatrixReadOnly, DOMParser, XMLSerializer, DOMPoint, DOMPointReadOnly, DOMRect, DOMRectReadOnly, WebKitCSSMatrix, ImageBitmapRenderingContext, OffscreenCanvasRenderingContext2D, Path2D, ImageBitmap, ImageData, Worker, XMLHttpRequest, Request, document, FontFace, Image, ResizeObserver, AudioBuffer, get AudioContext() { return Sounds; }, get webkitAudioContext() { return Sounds; }, get OfflineAudioContext() { return Sounds; }};
+const MORE = {ProgressEvent, UIEvent, MouseEvent, PointerEvent, KeyboardEvent, matchMedia, getComputedStyle, createImageBitmap, screen, OffscreenCanvas, HTMLElement, SVGElement, Element, HTMLCanvasElement, HTMLVideoElement, HTMLDivElement, HTMLImageElement, ...kinds, ...names, navigator, CanvasGradient, CanvasPattern, CanvasRenderingContext2D, DOMMatrix, DOMMatrixReadOnly, DOMParser, XMLSerializer, DOMPoint, DOMPointReadOnly, DOMRect, DOMRectReadOnly, WebKitCSSMatrix, ImageBitmapRenderingContext, OffscreenCanvasRenderingContext2D, Path2D, ImageBitmap, ImageData, Worker, XMLHttpRequest, Request, document, FontFace, Image, ResizeObserver, AudioBuffer, get AudioContext() { return Sounds; }, get webkitAudioContext() { return Sounds; }, get OfflineAudioContext() { return Sounds; }};
 own.document = world.document = document;
 export const localStorage = guard('localStorage', {}), sessionStorage = guard('sessionStorage', {});
 /** Sound as numbers from -1 to 1. */

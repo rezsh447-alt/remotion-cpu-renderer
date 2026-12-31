@@ -97,7 +97,8 @@ const TYPE = {float: 'FLOAT', vec2: 'FLOAT_VEC2', vec3: 'FLOAT_VEC3', vec4: 'FLO
   sampler2D: 'SAMPLER_2D', sampler3D: 'SAMPLER_3D', samplerCube: 'SAMPLER_CUBE', sampler2DArray: 'SAMPLER_2D_ARRAY', sampler2DShadow: 'SAMPLER_2D_SHADOW', samplerCubeShadow: 'SAMPLER_CUBE_SHADOW', sampler2DArrayShadow: 'SAMPLER_2D_ARRAY_SHADOW',
   isampler2D: 'INT_SAMPLER_2D', isampler3D: 'INT_SAMPLER_3D', isamplerCube: 'INT_SAMPLER_CUBE', isampler2DArray: 'INT_SAMPLER_2D_ARRAY', usampler2D: 'UNSIGNED_INT_SAMPLER_2D', usampler3D: 'UNSIGNED_INT_SAMPLER_3D', usamplerCube: 'UNSIGNED_INT_SAMPLER_CUBE', usampler2DArray: 'UNSIGNED_INT_SAMPLER_2D_ARRAY'};
 /** The commands of native/gl.rs. */
-const [IMAGE, UPLOAD, MIPS, BUFFER, SUB, FREE, DROP, PROGRAM, TARGET, CLEAR, WIPE, BLIT, COPY, FORGET, DRAW, PACK, MOVE] = Array.from({length: 17}, (_, i) => i + 1);
+export const OPS = Object.fromEntries(['IMAGE', 'UPLOAD', 'MIPS', 'BUFFER', 'SUB', 'FREE', 'DROP', 'PROGRAM', 'TARGET', 'CLEAR', 'WIPE', 'BLIT', 'COPY', 'FORGET', 'DRAW', 'PACK', 'MOVE', 'EXTRA', 'DISPATCH', 'SAVE', 'SWAP', 'LOAD', 'ALIAS'].map((n, i) => [n, i + 1]));
+const {IMAGE, UPLOAD, MIPS, BUFFER, SUB, FREE, DROP, PROGRAM, TARGET, CLEAR, WIPE, BLIT, COPY, FORGET, DRAW, PACK, MOVE} = OPS;
 const DIMS = {[GL.TEXTURE_2D]: 0, [GL.TEXTURE_CUBE_MAP]: 1, [GL.TEXTURE_3D]: 2, [GL.TEXTURE_2D_ARRAY]: 3};
 /** What a picture is kept as when only its channels were named. */
 const sized = (inner, type) => {
@@ -155,7 +156,7 @@ const PACKED = [
   ...['R11_EAC', 'SIGNED_R11_EAC', 'RG11_EAC', 'SIGNED_RG11_EAC', 'RGB8_ETC2', 'SRGB8_ETC2', 'RGB8_PUNCHTHROUGH_ALPHA1_ETC2', 'SRGB8_PUNCHTHROUGH_ALPHA1_ETC2', 'RGBA8_ETC2_EAC', 'SRGB8_ALPHA8_ETC2_EAC'].map((n, i) => ['WEBGL_compressed_texture_etc', `COMPRESSED_${n}`, 0x9270 + i, 4, 4, /RG11|RGBA8|ALPHA8/.test(n) ? 16 : 8, i > 3 ? 0 : i > 1 ? 2 : 1, i > 3 && i % 2 === 1]),
   ...['4x4', '5x4', '5x5', '6x5', '6x6', '8x5', '8x6', '8x8', '10x5', '10x6', '10x8', '10x10', '12x10', '12x12'].flatMap((n, i) => [['RGBA', 0x93b0], ['SRGB8_ALPHA8', 0x93d0]].map(([k, at], srgb) => ['WEBGL_compressed_texture_astc', `COMPRESSED_${k}_ASTC_${n}_KHR`, at + i, ...n.split('x').map(Number), 16, 0, !!srgb])),
 ];
-const packed = new Map();
+export const packed = new Map();
 for (const [ext, name, format, w, h, bytes, sides, srgb] of PACKED) {
   (EXTENSIONS[ext] ??= {})[name] = format;
   packed.set(format, {ext, w, h, bytes, each: [4, 2, 4, 0, 8][sides], inner: [srgb ? GL.SRGB8_ALPHA8 : GL.RGBA8, GL.R16F, GL.RG16F, 0, GL.RGBA16F][sides], format: [GL.RGBA, GL.RED, GL.RG, 0, GL.RGBA][sides], type: sides ? GL.HALF_FLOAT : GL.UNSIGNED_BYTE});
@@ -169,31 +170,13 @@ const OLD = {
   EXT_blend_minmax: () => ({MIN_EXT: 0x8007, MAX_EXT: 0x8008}), OES_texture_half_float: () => ({HALF_FLOAT_OES: 0x8d61}), WEBGL_depth_texture: () => ({UNSIGNED_INT_24_8_WEBGL: 0x84fa}), EXT_sRGB: () => ({SRGB_EXT: 0x8c40, SRGB_ALPHA_EXT: 0x8c42, SRGB8_ALPHA8_EXT: 0x8c43}),
   OES_standard_derivatives: () => ({FRAGMENT_SHADER_DERIVATIVE_HINT_OES: 0x8b8b}), OES_texture_float: () => ({}), OES_texture_half_float_linear: () => ({}), OES_element_index_uint: () => ({}), EXT_frag_depth: () => ({}), EXT_shader_texture_lod: () => ({}), WEBGL_color_buffer_float: () => ({RGBA32F_EXT: 0x8814}),
 };
-const LEAST = 1 << 16, face = (f) => ({func: GL.ALWAYS, ref: 0, mask: -1, write: -1, fail: GL.KEEP, zfail: GL.KEEP, zpass: GL.KEEP, f});
-
-/** One context. `native`: the calls of native/gl.rs, `pixels(source)`: {data, w, h} of a picture, video or canvas, `lack(what)`: called for what only a
- *  browser can do. */
-export class Context {
-  constructor(canvas, wish, {native, pixels, lack}, old = false) {
-    /** Whether the first WebGL was asked for: what it needed extensions for is there by itself, under other names. */
-    this.old = old;
-    Object.defineProperty(this, 'canvas', {value: canvas, enumerable: true});
-    this.at = {alpha: true, antialias: true, depth: true, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer: false, powerPreference: 'default', failIfMajorPerformanceCaveat: false, desynchronized: false, xrCompatible: false, ...Object.fromEntries(Object.entries(wish || {}).filter(([, v]) => v !== undefined))};
-    Object.assign(this, {native, pixels, lack, ids: 0, asked: new Set(), list: new Int32Array(LEAST), n: 0, blobs: [], heavy: 0, me: native.open()});
+const LEAST = 1 << 16;
+/** The list of what native/gl.rs has to do. `native`: its calls, `lack(what)`: called for what only a browser can do. */
+export class Tape {
+  constructor(api, {native, lack}) {
+    Object.assign(this, {api, native, lack, ids: 0, list: new Int32Array(LEAST), n: 0, blobs: [], heavy: 0, me: native.open()});
     this.real = new Float32Array(this.list.buffer);
-    this.state = {on: new Set([GL.DITHER]), unit: 0, units: Array.from({length: 64}, () => ({})), program: null, buffers: new Map(), blocks: [], vao: null, draw: null, read: null, box: null, scissor: null, clear: [0, 0, 0, 0], depth: 1, stencil: 0, colors: 15, depthMask: true, depthFunc: GL.LESS, near: 0, far: 1, front: GL.CCW, cull: GL.BACK, eq: [GL.FUNC_ADD, GL.FUNC_ADD], how: [GL.ONE, GL.ZERO, GL.ONE, GL.ZERO], tint: [0, 0, 0, 0], offset: [0, 0], sides: [face(GL.FRONT), face(GL.BACK)], store: {[GL.UNPACK_ALIGNMENT]: 4, [GL.PACK_ALIGNMENT]: 4}, line: 1, fixed: Array.from({length: 16}, () => [0, 0, 0, 1]), renderbuffer: null};
-    this.plain = this.createVertexArray();
-    this.state.vao = this.plain;
-    this.target = this.source = undefined;
-    this.shown = null;
-    this.fit();
-    const {width: w, height: h} = this.size;
-    this.state.box = [0, 0, w, h];
-    this.state.scissor = [0, 0, w, h];
   }
-
-  /* ------------------------------------------------------------------------------------------------------------------ the list */
-
   emit(op, ...a) {
     const {length} = a;
     this.room(length + 2);
@@ -227,9 +210,37 @@ export class Context {
     try {
       work();
     } catch (e) {
-      this.lack(`WebGL (${e.message.trim().split('\n')[0]})`);
+      this.lack(`${this.api} (${e.message.trim().split('\n')[0]})`);
     }
   }
+  close() {
+    this.closed = true;
+    this.end?.();
+  }
+}
+const face = (f) => ({func: GL.ALWAYS, ref: 0, mask: -1, write: -1, fail: GL.KEEP, zfail: GL.KEEP, zpass: GL.KEEP, f});
+
+/** One context. `native`: the calls of native/gl.rs, `pixels(source)`: {data, w, h} of a picture, video or canvas, `lack(what)`: called for what only a
+ *  browser can do. */
+export class Context extends Tape {
+  constructor(canvas, wish, {native, pixels, lack}, old = false) {
+    super('WebGL', {native, lack});
+    /** Whether the first WebGL was asked for: what it needed extensions for is there by itself, under other names. */
+    this.old = old;
+    Object.defineProperty(this, 'canvas', {value: canvas, enumerable: true});
+    this.at = {alpha: true, antialias: true, depth: true, stencil: false, premultipliedAlpha: true, preserveDrawingBuffer: false, powerPreference: 'default', failIfMajorPerformanceCaveat: false, desynchronized: false, xrCompatible: false, ...Object.fromEntries(Object.entries(wish || {}).filter(([, v]) => v !== undefined))};
+    Object.assign(this, {pixels, asked: new Set()});
+    this.state = {on: new Set([GL.DITHER]), unit: 0, units: Array.from({length: 64}, () => ({})), program: null, buffers: new Map(), blocks: [], vao: null, draw: null, read: null, box: null, scissor: null, clear: [0, 0, 0, 0], depth: 1, stencil: 0, colors: 15, depthMask: true, depthFunc: GL.LESS, near: 0, far: 1, front: GL.CCW, cull: GL.BACK, eq: [GL.FUNC_ADD, GL.FUNC_ADD], how: [GL.ONE, GL.ZERO, GL.ONE, GL.ZERO], tint: [0, 0, 0, 0], offset: [0, 0], sides: [face(GL.FRONT), face(GL.BACK)], store: {[GL.UNPACK_ALIGNMENT]: 4, [GL.PACK_ALIGNMENT]: 4}, line: 1, fixed: Array.from({length: 16}, () => [0, 0, 0, 1]), renderbuffer: null};
+    this.plain = this.createVertexArray();
+    this.state.vao = this.plain;
+    this.target = this.source = undefined;
+    this.shown = null;
+    this.fit();
+    const {width: w, height: h} = this.size;
+    this.state.box = [0, 0, w, h];
+    this.state.scissor = [0, 0, w, h];
+  }
+
   /** The buffers of the canvas, in its size. */
   fit() {
     const w = Math.max(1, this.canvas.width | 0), h = Math.max(1, this.canvas.height | 0);
@@ -281,10 +292,6 @@ export class Context {
       if (!this.at.preserveDrawingBuffer) this.fresh = true;
     }
     return this.shown;
-  }
-  close() {
-    this.closed = true;
-    this.end?.();
   }
 
   /* ----------------------------------------------------------------------------------------------------------- what can be asked */

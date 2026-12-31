@@ -259,7 +259,10 @@ impl Mem {
 }
 impl Drop for Mem {
     fn drop(&mut self) {
-        unsafe { dealloc(self.p, self.layout) }
+        // the memory of another picture is not given back
+        if self.layout.size() > 0 {
+            unsafe { dealloc(self.p, self.layout) }
+        }
     }
 }
 
@@ -282,6 +285,8 @@ pub struct Image {
     off: [i32; 16],
     /** the stencil, as long as there is one */
     marks: Option<Mem>,
+    /** whose pixels these are, when they are not its own */
+    _of: Option<Arc<Image>>,
 }
 /// A picture as shaders see it, for all cores.
 struct Seen(Tex);
@@ -334,7 +339,7 @@ impl Image {
         }
         let area = if samples > 0 { w.div_ceil(T) * h.div_ceil(T) * T * T * samples } else { n };
         let marks = matches!(inner, 0x88f0 | 0x8cad).then(|| Mem::new(area));
-        let i = Image { mem: Mem::new(area * wide(kind)), dim, w, h, d: layers, levels: levels.min(16), samples, kind, has, off, marks };
+        let i = Image { mem: Mem::new(area * wide(kind)), dim, w, h, d: layers, levels: levels.min(16), samples, kind, has, off, marks, _of: None };
         // channels that are not there are 0, the last one 1
         if has & 8 == 0 && kind != ONE {
             let mut one = [0u8; 16];
@@ -489,6 +494,10 @@ unsafe fn unpack(p: *const u8, format: u32, kind: u32, whole: bool) -> [f32; 4] 
         let n = pixel(format, kind).0;
         let short = || (p as *const u16).read_unaligned() as u32;
         let word = || (p as *const u32).read_unaligned();
+        if format == 0x80e1 {
+            let c = unpack(p, 0x1908, kind, whole);
+            return [c[2], c[1], c[0], c[3]];
+        }
         let part = |v: u32, at: u32, bits: u32| (v >> at & ((1 << bits) - 1)) as f32 / ((1u32 << bits) - 1) as f32;
         let small = |v: u32, bits: u32| {
             let e = v >> bits;
@@ -646,6 +655,7 @@ impl Image {
             aniso: 1.0,
             lod: [-1000.0, 1000.0],
             off: self.off,
+            samples: self.samples as i32,
         }
     }
     /// Every level from the one before it.
@@ -766,6 +776,8 @@ struct Draw {
     pins: Vec<Pin>,
     words: Vec<u32>,
     tex: Vec<Tex>,
+    /** what WebGPU has more */
+    more: More,
     /** the pictures of `tex`, so that they stay until it is drawn */
     _keep: Vec<Arc<Image>>,
     view: [i32; 4],
@@ -796,6 +808,22 @@ impl Draw {
         self.flags >> bit & 1 == 1
     }
 }
+/// What a draw of WebGPU says besides: a number for all vertices, the first copy, memory that the shaders read and write, how pictures are looked at
+/// ([dim, layer, layers, sRGB or not]), and how each colour is mixed.
+#[derive(Default)]
+struct More {
+    base: u32,
+    copy: usize,
+    /** how many of `bufs` are for the first shader */
+    first: usize,
+    bufs: Vec<Buf>,
+    _keep: Vec<Arc<Vec<u8>>>,
+    writes: bool,
+    views: Vec<[i32; 4]>,
+    mix: Vec<(Option<Blend>, u32)>,
+}
+unsafe impl Send for More {}
+unsafe impl Sync for More {}
 enum Op {
     Clear { mask: u32, clip: Option<[i32; 4]>, colors: u32, rgba: [f32; 4], depth: Option<f32>, write: u8, stencil: u8 },
     Wipe { color: usize, value: [f32; 4], colors: u32, clip: Option<[i32; 4]> },
@@ -833,6 +861,7 @@ struct Soft {
     read: Target,
     pass: Pass,
     blank: Vec<Arc<Image>>,
+    more: Option<More>,
 }
 
 pub struct Args<'a> {
@@ -1044,17 +1073,202 @@ impl Soft {
                     let d = self.buffers.get(&f).ok_or("a buffer without a size")?[from..from + n].to_vec();
                     Arc::make_mut(self.buffers.get_mut(&t).ok_or("a buffer without a size")?)[to..to + n].copy_from_slice(&d);
                 }
+                18 => {
+                    let (base, copy, first, stores) = (a.e(), a.u(), a.u(), a.b());
+                    let (bufs, keep, writes) = self.memory(&mut a)?;
+                    let n = a.u();
+                    let views = (0..n).map(|_| a.four()).collect();
+                    let n = a.u();
+                    let mix = (0..n)
+                        .map(|_| {
+                            let (on, b) = (a.b(), Blend { eq: [a.e(), a.e()], how: [a.e(), a.e(), a.e(), a.e()], tint: [a.f(), a.f(), a.f(), a.f()] });
+                            (on.then_some(b), a.e())
+                        })
+                        .collect();
+                    self.more = Some(More { base, copy, first, bufs, _keep: keep, writes: writes || stores, views, mix });
+                }
+                19 => self.compute(&mut a)?,
+                // from a picture into memory
+                20 => {
+                    self.finish(None)?;
+                    let i = self.image(a.i())?;
+                    let (level, x, y, z, w, h, d) = (a.u(), a.u(), a.u(), a.u(), a.u(), a.u(), a.u());
+                    let (format, kind, id, off, row, high) = (a.e(), a.e(), a.i(), a.u(), a.u(), a.u());
+                    let b = Arc::make_mut(self.buffers.get_mut(&id).ok_or("a buffer without a size")?);
+                    for l in 0..d {
+                        let from = off + l * row * high;
+                        if from > b.len() {
+                            return Err("a buffer is too small".into());
+                        }
+                        give(&Spot { image: i.clone(), level, layer: z + l }, [x, y, w, h], format, kind, row, &mut b[from..])?;
+                    }
+                }
+                // from a picture into another
+                21 => {
+                    self.finish(None)?;
+                    let (f, fl, fx, fy, fz) = (self.image(a.i())?, a.u(), a.u(), a.u(), a.u());
+                    let (t, tl, tx, ty, tz) = (self.image(a.i())?, a.u(), a.u(), a.u(), a.u());
+                    let (w, h, d) = (a.u(), a.u(), a.u());
+                    let s = wide(f.kind);
+                    if s != wide(t.kind) || f.samples != t.samples {
+                        return Err("a picture is copied into one of another kind".into());
+                    }
+                    if f.samples > 0 {
+                        let n = f.w.div_ceil(T) * f.h.div_ceil(T) * T * T * f.samples;
+                        unsafe { std::ptr::copy_nonoverlapping(f.mem.p, t.mem.p, n * s) };
+                        if let (Some(p), Some(q)) = (&f.marks, &t.marks) {
+                            unsafe { std::ptr::copy_nonoverlapping(p.p, q.p, n) };
+                        }
+                        continue;
+                    }
+                    crew(d * h, &|r| {
+                        let (z, y) = (r / h, r % h);
+                        unsafe {
+                            std::ptr::copy(f.at(fl, fx, fy + y, fz + z), t.at(tl, tx, ty + y, tz + z), w * s);
+                            if let (Some(p), Some(q)) = (f.mark(fx, fy + y, 0), t.mark(tx, ty + y, 0)) {
+                                std::ptr::copy(p, q, w);
+                            }
+                        }
+                    });
+                }
+                // from memory into a picture
+                22 => {
+                    let i = self.image(a.i())?;
+                    if self.used(&i) {
+                        self.finish(None)?;
+                    }
+                    let (level, x, y, z, w, h, d) = (a.u(), a.u(), a.u(), a.u(), a.u(), a.u(), a.u());
+                    let (format, kind, id, off, row, high) = (a.e(), a.e(), a.i(), a.u(), a.u(), a.u());
+                    let b = self.buffers.get(&id).ok_or("a buffer without a size")?;
+                    let row = row / pixel(format, kind).1;
+                    i.take(&Parcel {
+                        level,
+                        x,
+                        y,
+                        z,
+                        w,
+                        h,
+                        d,
+                        format,
+                        kind,
+                        row,
+                        high,
+                        skip: [0; 3],
+                        align: 1,
+                        flip: false,
+                        times: false,
+                        element: false,
+                        data: b.get(off..).unwrap_or(&[]),
+                    })?;
+                }
+                // the same pixels under another number, seen as colours of a screen or as they are
+                23 => {
+                    let (id, i, inner) = (a.i(), self.image(a.i())?, a.e());
+                    let (kind, has) = kept(inner)?;
+                    if wide(kind) != wide(i.kind) {
+                        return Err("a picture is seen as one of another kind".into());
+                    }
+                    let mem = Mem { p: i.mem.p, layout: Layout::new::<()>() };
+                    self.images.insert(id, Arc::new(Image { mem, dim: i.dim, w: i.w, h: i.h, d: i.d, levels: i.levels, samples: i.samples, kind, has, off: i.off, marks: None, _of: Some(i) }));
+                }
                 _ => return Err(format!("command {op}")),
             }
         }
+        Ok(())
+    }
+    /// The memory that shaders use, as it stands in the list: which buffer, where it begins, how much of it, and whether they write.
+    fn memory(&mut self, a: &mut Args) -> Result<(Vec<Buf>, Vec<Arc<Vec<u8>>>, bool), String> {
+        let n = a.u();
+        let all: Vec<(i32, usize, usize, bool)> = (0..n).map(|_| (a.i(), a.u(), a.u(), a.b())).collect();
+        // what still has to be drawn keeps what it was given
+        for q in &all {
+            if q.3 {
+                Arc::make_mut(self.buffers.get_mut(&q.0).ok_or("a buffer without a size")?);
+            }
+        }
+        let mut keep: Vec<Arc<Vec<u8>>> = Vec::new();
+        let mut bufs = Vec::new();
+        for (id, off, size, write) in &all {
+            let b = self.buffers.get(id).ok_or("a buffer without a size")?;
+            let n = (*size).min(b.len().saturating_sub(*off)) / 4;
+            bufs.push(Buf { p: unsafe { b.as_ptr().add((*off).min(b.len())) } as *mut u32, n: n as u32 });
+            if !write {
+                keep.push(b.clone());
+            }
+        }
+        Ok((bufs, keep, all.iter().any(|q| q.3)))
+    }
+    /// A compute shader for all of its groups. Where they do not talk to each other, one after the other goes into the eight places.
+    fn compute(&mut self, a: &mut Args) -> Fault {
+        self.finish(None)?;
+        let f = ready(a.u())?;
+        let (n, s) = ([a.u(), a.u(), a.u()], [a.u(), a.u(), a.u()]);
+        let (apart, room) = (a.b(), a.u());
+        let (mut bufs, keep, _) = self.memory(a)?;
+        let nt = a.u();
+        let views: Vec<[i32; 4]> = (0..nt).map(|_| a.four()).collect();
+        let mut hold = Vec::new();
+        let mut tex: Vec<Tex> = Vec::new();
+        for v in views {
+            let t = self.texture(a, &mut hold);
+            tex.push(turn(t, v));
+        }
+        self.pass.uses.clear();
+        drop(keep);
+        let (size, groups) = (s[0] * s[1] * s[2], n[0] * n[1] * n[2]);
+        let word = |v: usize| f32::from_bits(v as u32);
+        // what the eight get: their place among all, in the group, its number, whether they are there, the group, how many groups
+        let fill = |input: &mut [F; 14], from: usize, all: usize| {
+            let mut c = [[0f32; 8]; 14];
+            for l in 0..8 {
+                let i = from + l;
+                let (g, q) = (i / size, i % size);
+                let (g, q) = if i < all { (g, q) } else { (from / size, from % size) };
+                let w = [g % n[0], g / n[0] % n[1], g / n[0] / n[1]];
+                let p = [q % s[0], q / s[0] % s[1], q / s[0] / s[1]];
+                for k in 0..3 {
+                    (c[k][l], c[3 + k][l], c[8 + k][l], c[11 + k][l]) = (word(w[k] * s[k] + p[k]), word(p[k]), word(w[k]), word(n[k]));
+                }
+                (c[6][l], c[7][l]) = (word(q), if i < all { f32::from_bits(!0) } else { 0.0 });
+            }
+            *input = c.map(of);
+        };
+        let (tp, bp) = (Raw(tex.as_mut_ptr()), Raw(bufs.as_mut_ptr()));
+        if apart {
+            let total = size * groups;
+            crew(total.div_ceil(512), &|c| {
+                let mut input = [zero(); 14];
+                for from in (c * 512..(c * 512 + 512).min(total)).step_by(8) {
+                    fill(&mut input, from, total);
+                    let env = Env { u: std::ptr::null(), i: input.as_ptr(), t: unsafe { tp.at(0) }, b: unsafe { bp.at(0) } };
+                    unsafe { f(std::hint::black_box(&env), std::ptr::without_provenance_mut(1)) };
+                }
+            });
+            return Ok(());
+        }
+        let (count, each) = (bufs.len(), size.div_ceil(8));
+        let part = (256 / size).max(1);
+        crew(groups.div_ceil(part), &|c| {
+            let mut input = vec![[zero(); 14]; each];
+            let mut own = vec![0u32; room];
+            let mut bufs: Vec<Buf> = (0..count).map(|i| unsafe { *bp.at(i) }).collect();
+            bufs.push(Buf { p: own.as_mut_ptr(), n: room as u32 });
+            for g in c * part..(c * part + part).min(groups) {
+                own.fill(0);
+                for (i, q) in input.iter_mut().enumerate() {
+                    fill(q, g * size + 8 * i, g * size + size);
+                }
+                let envs: Vec<Env> = input.iter().map(|q| Env { u: std::ptr::null(), i: q.as_ptr(), t: unsafe { tp.at(0) }, b: bufs.as_ptr() }).collect();
+                unsafe { f(std::hint::black_box(envs.as_ptr()), std::ptr::without_provenance_mut(each)) };
+            }
+        });
         Ok(())
     }
     fn image(&self, id: i32) -> Result<Arc<Image>, String> {
         self.images.get(&id).cloned().ok_or_else(|| "a picture without a size".to_string())
     }
     fn used(&self, i: &Arc<Image>) -> bool {
-        self.pass.uses.contains(&(Arc::as_ptr(i) as usize))
-            || (!self.pass.ops.is_empty() && self.draw.colors.iter().flatten().chain(&self.draw.depth).any(|s| Arc::ptr_eq(&s.image, i)))
+        self.pass.uses.contains(&(i.mem.p as usize)) || (!self.pass.ops.is_empty() && self.draw.colors.iter().flatten().chain(&self.draw.depth).any(|s| s.image.mem.p == i.mem.p))
     }
     fn target(&self, a: &mut Args) -> Result<Target, String> {
         let n = a.u();
@@ -1114,7 +1328,7 @@ impl Soft {
                 return t;
             }
         };
-        self.pass.uses.insert(Arc::as_ptr(&i) as usize);
+        self.pass.uses.insert(i.mem.p as usize);
         let mut t = i.seen();
         let how = |w: u32| match w {
             0x2901 => 0,
@@ -1165,7 +1379,13 @@ impl Soft {
             })
             .collect();
         let mut keep = Vec::new();
-        let tex = (0..nt).map(|_| self.texture(a, &mut keep)).collect();
+        let more = self.more.take().unwrap_or_default();
+        let tex = (0..nt)
+            .map(|i| {
+                let t = self.texture(a, &mut keep);
+                more.views.get(i).map_or(t, |v| turn(t, *v))
+            })
+            .collect();
         let words = a.list[a.at..a.at + nw].iter().map(|w| *w as u32).collect();
         let t = &self.draw;
         let mut clip = meet(view, [0, 0, t.w as i32, t.h as i32]);
@@ -1178,10 +1398,11 @@ impl Soft {
         let bit = |b: u32| flags >> b & 1 == 1;
         let colors = flags >> 8 & 15;
         let paints = colors != 0 && program.colors.iter().any(|c| matches!(t.colors.get(c.0), Some(Some(_))));
-        let late = program.kills || program.depth || (bit(5) && t.samples > 0);
+        let late = program.kills || program.depth || more.writes || (bit(5) && t.samples > 0);
         let index = if kind != 0 { Some((self.buffers.get(&index).ok_or("no list of vertices")?.clone(), kind)) } else { None };
         let blend = bit(0).then_some(blend);
-        let solid = paints && !late && blend.is_none() && colors == 15;
+        let solid = paints && !late && blend.is_none() && colors == 15 && more.mix.iter().all(|m| m.0.is_none() && m.1 == 15);
+        let writes = more.writes;
         let prims = match mode {
             4 => count / 3,
             5 | 6 => count.saturating_sub(2),
@@ -1204,6 +1425,7 @@ impl Soft {
             pins,
             words,
             tex,
+            more,
             _keep: keep,
             view,
             range,
@@ -1221,7 +1443,7 @@ impl Soft {
             per: 0,
         })));
         // many triangles are drawn in portions, so that they need not all be there at once
-        if self.pass.tris > 6_000_000 {
+        if writes || self.pass.tris > 6_000_000 {
             let f = std::mem::take(&mut self.pass.forget);
             self.finish(None)?;
             self.pass.forget = f;
@@ -1300,43 +1522,16 @@ impl Soft {
     fn pixels(&mut self, x: usize, y: usize, w: usize, h: usize, format: u32, kind: u32, align: usize, out: &mut [u8]) -> Fault {
         self.finish(None)?;
         let Some(s) = self.read.colors.first().cloned().flatten().or(self.read.depth.clone()) else { return Ok(()) };
-        let (n, step) = pixel(format, kind);
-        let row = (w * step).next_multiple_of(align.max(1));
-        if out.len() < row * h.saturating_sub(1) + w * step {
-            return Err("readPixels(): the array is too small".into());
-        }
-        let (iw, ih, _) = s.image.size(s.level);
-        let to = Raw(out.as_mut_ptr());
-        crew(h, &|r| {
-            for i in 0..w {
-                if x + i >= iw || y + r >= ih {
-                    continue;
-                }
-                unsafe {
-                    let mut c = s.image.get(s.level, x + i, y + r, s.layer, 0);
-                    if s.image.kind == SRGB {
-                        c = [dark1(c[0]), dark1(c[1]), dark1(c[2]), c[3]];
-                    }
-                    let to = to.at(r * row + i * step);
-                    for (q, c) in c.iter().enumerate().take(n) {
-                        match kind {
-                            0x1401 => *to.add(q) = if s.image.kind == WHOLE { c.to_bits() as u8 } else { (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8 },
-                            0x140b | 0x8d61 => (to as *mut u16).add(q).write_unaligned(half1(*c)),
-                            _ => (to as *mut f32).add(q).write_unaligned(*c),
-                        }
-                    }
-                }
-            }
-        });
-        Ok(())
+        let row = (w * pixel(format, kind).1).next_multiple_of(align.max(1));
+        give(&s, [x, y, w, h], format, kind, row, out)
     }
-    /// What the canvas shows, from the top.
-    fn show(&mut self, id: i32, out: &mut [u8]) -> Fault {
+    /// What the canvas shows, from the top. `how`: 0 for a picture from below, 1 for one from the top, 2 for one from the top without transparency
+    fn show(&mut self, id: i32, out: &mut [u8], how: usize) -> Fault {
         let i = self.image(id)?;
         if out.len() < i.w * i.h * 4 {
             return Err("the picture does not fit".into());
         }
-        if !self.pass.ops.is_empty() && matches!(self.draw.colors.first(), Some(Some(s)) if Arc::ptr_eq(&s.image, &i)) {
+        if how == 0 && !self.pass.ops.is_empty() && matches!(self.draw.colors.first(), Some(Some(s)) if Arc::ptr_eq(&s.image, &i)) {
             return self.finish(Some(out));
         }
         self.finish(None)?;
@@ -1352,12 +1547,81 @@ impl Soft {
                             *a += b / n as f32;
                         }
                     }
-                    raw(to.at(((i.h - 1 - y) * i.w + x) * 4), BYTES, c);
+                    if how == 2 {
+                        c[3] = 1.0;
+                    }
+                    raw(to.at((if how == 0 { i.h - 1 - y } else { y } * i.w + x) * 4), BYTES, c);
                 }
             }
         });
         Ok(())
     }
+}
+/// Pixels of a picture as somebody wants them.
+fn give(s: &Spot, [x, y, w, h]: [usize; 4], format: u32, kind: u32, row: usize, out: &mut [u8]) -> Fault {
+    let (n, step) = pixel(format, kind);
+    if h == 0 || w == 0 {
+        return Ok(());
+    }
+    if out.len() < row * (h - 1) + w * step {
+        return Err("the pixels do not fit into what is there for them".into());
+    }
+    if step
+        != n * match kind {
+            0x1400 | 0x1401 => 1,
+            0x1402 | 0x1403 | 0x140b | 0x8d61 => 2,
+            _ => 4,
+        }
+    {
+        return Err(format!("pixels of the kind 0x{kind:x} cannot be written"));
+    }
+    let (iw, ih, _) = s.image.size(s.level);
+    let to = Raw(out.as_mut_ptr());
+    crew(h, &|r| {
+        for i in 0..w {
+            if x + i >= iw || y + r >= ih {
+                continue;
+            }
+            unsafe {
+                let mut c = s.image.get(s.level, x + i, y + r, s.layer, 0);
+                if s.image.kind == SRGB {
+                    c = [dark1(c[0]), dark1(c[1]), dark1(c[2]), c[3]];
+                }
+                if format == 0x80e1 {
+                    c.swap(0, 2);
+                }
+                let to = to.at(r * row + i * step);
+                for (q, c) in c.iter().enumerate().take(n) {
+                    match kind {
+                        0x1401 => *to.add(q) = if s.image.kind == WHOLE { c.to_bits() as u8 } else { (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8 },
+                        0x1400 => *to.add(q) = if s.image.kind == WHOLE { c.to_bits() as u8 } else { (c.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8 },
+                        0x1402 | 0x1403 => {
+                            (to as *mut u16).add(q).write_unaligned(if s.image.kind == WHOLE { c.to_bits() as u16 } else { (c.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16 })
+                        }
+                        0x140b | 0x8d61 => (to as *mut u16).add(q).write_unaligned(half1(*c)),
+                        _ => (to as *mut f32).add(q).write_unaligned(*c),
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
+}
+/// A picture as a view of WebGPU shows it.
+fn turn(mut t: Tex, v: [i32; 4]) -> Tex {
+    let [dim, layer, layers, srgb] = v;
+    if layer > 0 {
+        for l in 0..t.levels as usize {
+            t.off[l] += layer * (t.w >> l).max(1) * (t.h >> l).max(1);
+        }
+    }
+    if t.dim != SOLID {
+        (t.dim, t.d) = (dim, layers);
+    }
+    if t.kind == BYTES || t.kind == SRGB {
+        t.kind = if srgb != 0 { SRGB } else { BYTES };
+    }
+    t
 }
 /// Copies a part of a picture to a part of another; samples are mixed.
 fn blit(f: &Spot, t: &Spot, s: [i32; 4], d: [i32; 4], clip: [i32; 4], smooth: bool) {
@@ -1509,7 +1773,7 @@ impl Draw {
         self.chunks = (0..n).map(|_| Cell::default()).collect();
     }
     fn vertex(&self, i: usize) -> u32 {
-        match &self.index {
+        let v = match &self.index {
             None => (self.first + i) as u32,
             Some((b, kind)) => {
                 let p = self.first;
@@ -1519,7 +1783,8 @@ impl Draw {
                     _ => b.get(p + 4 * i..p + 4 * i + 4).map_or(0, |v| u32::from_le_bytes([v[0], v[1], v[2], v[3]])),
                 }
             }
-        }
+        };
+        v.wrapping_add(self.more.base)
     }
     fn shape(&self, vs: Shader, c: usize, t: &Target, grid: (usize, usize)) -> Chunk {
         let each = match self.mode {
@@ -1595,8 +1860,8 @@ impl Draw {
         };
         let mut input = [zero(); 66];
         let mut output = [zero(); 160];
-        let env = Env { u: self.words.as_ptr() as *const f32, i: input.as_ptr(), t: self.tex.as_ptr() };
-        let first = copies.start;
+        let env = Env { u: self.words.as_ptr() as *const f32, i: input.as_ptr(), t: self.tex.as_ptr(), b: self.more.bufs.as_ptr() };
+        let first = copies.start + self.more.copy;
         for at in (0..total).step_by(8) {
             unsafe {
                 let id: [usize; 8] = std::array::from_fn(|i| (at + i).min(total - 1));
@@ -1623,6 +1888,9 @@ impl Draw {
                 let m = 8.min(total - at);
                 for i in 0..m {
                     s.pos[at + i] = std::array::from_fn(|q| *o.add(q * 8 + i));
+                    if self.has(17) {
+                        s.pos[at + i][1] = -s.pos[at + i][1];
+                    }
                     if self.mode == 0 {
                         s.size[at + i] = *o.add(32 + i);
                     }
@@ -1650,8 +1918,8 @@ impl Draw {
     }
 }
 /// How far a corner is inside each of the borders.
-fn inside(p: [f32; 4], g: [f32; 2]) -> [f32; 7] {
-    [p[3] - 1e-7, p[2] + p[3], p[3] - p[2], g[0] * p[3] + p[0], g[0] * p[3] - p[0], g[1] * p[3] + p[1], g[1] * p[3] - p[1]]
+fn inside(p: [f32; 4], g: [f32; 2], zero: bool) -> [f32; 7] {
+    [p[3] - 1e-7, if zero { p[2] } else { p[2] + p[3] }, p[3] - p[2], g[0] * p[3] + p[0], g[0] * p[3] - p[0], g[1] * p[3] + p[1], g[1] * p[3] - p[1]]
 }
 impl Shaper<'_> {
     fn corner(&self, v: u32) -> Corner {
@@ -1661,7 +1929,7 @@ impl Shaper<'_> {
         [
             (p[0] * w * 0.5 + 0.5) * d.view[2] as f64 + d.view[0] as f64,
             (p[1] * w * 0.5 + 0.5) * d.view[3] as f64 + d.view[1] as f64,
-            r[0] + (p[2] * w * 0.5 + 0.5) * (r[1] - r[0]),
+            r[0] + if d.has(16) { p[2] * w } else { p[2] * w * 0.5 + 0.5 } * (r[1] - r[0]),
             w,
         ]
     }
@@ -1679,24 +1947,27 @@ impl Shaper<'_> {
     fn triangle(&mut self, v: [u32; 3]) {
         let p = v.map(|i| self.pos[i as usize]);
         let mut out = [0u32; 3];
+        // the corner that gives what is not mixed: the last one, for WebGPU the first
+        let own = v[if self.d.has(16) { 0 } else { 2 }];
         if p.iter().flatten().any(|c| !c.is_finite()) {
             return;
         }
         for (o, p) in out.iter_mut().zip(&p) {
             let (x, y, z, w) = (p[0], p[1], p[2], p[3]);
-            *o = (x < -w) as u32 | ((x > w) as u32) << 1 | ((y < -w) as u32) << 2 | ((y > w) as u32) << 3 | ((z < -w) as u32) << 4 | ((z > w) as u32) << 5;
+            let near = if self.d.has(16) { 0.0 } else { -w };
+            *o = (x < -w) as u32 | ((x > w) as u32) << 1 | ((y < -w) as u32) << 2 | ((y > w) as u32) << 3 | ((z < near) as u32) << 4 | ((z > w) as u32) << 5;
         }
         if out[0] & out[1] & out[2] != 0 {
             return;
         }
-        let near = |p: [f32; 4]| inside(p, self.guard).iter().any(|d| *d < 0.0);
+        let near = |p: [f32; 4]| inside(p, self.guard, self.d.has(16)).iter().any(|d| *d < 0.0);
         if !p.iter().any(|p| near(*p)) {
             let c = v.map(|i| self.corner(i));
-            return self.set(c, v, v[2], None);
+            return self.set(c, v, own, None);
         }
         let mut poly = v.to_vec();
         for plane in 0..7 {
-            let d: Vec<f32> = poly.iter().map(|i| inside(self.pos[*i as usize], self.guard)[plane]).collect();
+            let d: Vec<f32> = poly.iter().map(|i| inside(self.pos[*i as usize], self.guard, self.d.has(16))[plane]).collect();
             if d.iter().all(|d| *d >= 0.0) {
                 continue;
             }
@@ -1719,13 +1990,14 @@ impl Shaper<'_> {
         for i in 1..poly.len() - 1 {
             let t = [poly[0], poly[i], poly[i + 1]];
             let c = t.map(|i| self.corner(i));
-            self.set(c, t, v[2], None);
+            self.set(c, t, own, None);
         }
     }
     fn line(&mut self, v: [u32; 2]) {
+        let own = v[if self.d.has(16) { 0 } else { 1 }];
         let mut v = v;
         for plane in 0..7 {
-            let d = v.map(|i| inside(self.pos[i as usize], self.guard)[plane]);
+            let d = v.map(|i| inside(self.pos[i as usize], self.guard, self.d.has(16))[plane]);
             if d[0] < 0.0 && d[1] < 0.0 || d.iter().any(|d| d.is_nan()) {
                 return;
             }
@@ -1743,12 +2015,12 @@ impl Shaper<'_> {
         }
         let (nx, ny) = (-dy / l * 0.5, dx / l * 0.5);
         let side = |c: Corner, s: f64| [c[0] + nx * s, c[1] + ny * s, c[2], c[3]];
-        self.set([side(a, -1.0), side(b, -1.0), side(b, 1.0)], [v[0], v[1], v[1]], v[1], None);
-        self.set([side(a, -1.0), side(b, 1.0), side(a, 1.0)], [v[0], v[1], v[0]], v[1], None);
+        self.set([side(a, -1.0), side(b, -1.0), side(b, 1.0)], [v[0], v[1], v[1]], own, None);
+        self.set([side(a, -1.0), side(b, 1.0), side(a, 1.0)], [v[0], v[1], v[0]], own, None);
     }
     fn dot(&mut self, v: u32) {
         let p = self.pos[v as usize];
-        if p[3] <= 0.0 || p[2].abs() > p[3] || !p.iter().all(|c| c.is_finite()) {
+        if p[3] <= 0.0 || p[2] > p[3] || p[2] < if self.d.has(16) { 0.0 } else { -p[3] } || !p.iter().all(|c| c.is_finite()) {
             return;
         }
         let c = self.corner(v);
@@ -2390,7 +2662,12 @@ impl Paint<'_> {
         let mut output = [zero(); 36];
         let samples = self.t.samples.max(1);
         let two_ = |i: &[Item]| i.len() == 2;
-        let env = Env { u: unsafe { (d.words.as_ptr() as *const f32).add(p.words[0]) }, i: input.as_ptr(), t: unsafe { d.tex.as_ptr().add(p.units[0]) } };
+        let env = Env {
+            u: unsafe { (d.words.as_ptr() as *const f32).add(p.words[0]) },
+            i: input.as_ptr(),
+            t: unsafe { d.tex.as_ptr().add(p.units[0]) },
+            b: unsafe { d.more.bufs.as_ptr().add(d.more.first) },
+        };
         for pair in items.chunks(2) {
             let (i, j) = (&pair[0], &pair[pair.len() - 1]);
             let (ci, cj) = (chunks[i.chunk as usize], chunks[j.chunk as usize]);
@@ -2458,6 +2735,7 @@ impl Paint<'_> {
         let p = &*d.program;
         let (si, sj) = (items[0].square as usize * 4, items[1].square as usize * 4);
         let alpha = (d.has(5) && samples > 1).then_some(o[5]);
+        let whole = (d.blend, d.colors);
         for s in 0..samples {
             let m = (cover[0] >> (4 * s) & 15 | (cover[1] >> (4 * s) & 15) << 4) & alive;
             if m == 0 {
@@ -2523,7 +2801,8 @@ impl Paint<'_> {
             for (n, (place, _)) in p.colors.iter().enumerate() {
                 let Some(Some(c)) = self.t.colors.get(*place) else { continue };
                 let src: [F; 4] = std::array::from_fn(|i| o[2 + 4 * n + i]);
-                let has = d.colors & c.image.has;
+                let (blend, wanted) = d.more.mix.get(*place).unwrap_or(&whole);
+                let has = wanted & c.image.has;
                 let kind = c.image.kind;
                 if has == 0 {
                     continue;
@@ -2535,7 +2814,7 @@ impl Paint<'_> {
                         let (pi, pj) = (plane.add(si), plane.add(sj));
                         let there = load2(pi, pj);
                         let lit = |c: [F; 4]| if kind == SRGB { [unlight(c[0]), unlight(c[1]), unlight(c[2]), c[3]] } else { c };
-                        let v = match &d.blend {
+                        let v = match blend {
                             None => bytes(lit(src)),
                             Some(b) => {
                                 let mut t = floats(there);
@@ -2556,7 +2835,7 @@ impl Paint<'_> {
                     } else {
                         let at = |i: usize| planes[i][s].as_ptr() as *mut f32;
                         let there: [F; 4] = std::array::from_fn(|i| load2(at(i).add(si), at(i).add(sj)));
-                        let v = match &d.blend {
+                        let v = match blend {
                             Some(b) if kind != WHOLE => mixed(b, &src, &there),
                             _ => src,
                         };
@@ -2897,7 +3176,7 @@ unsafe fn act(env: V, which: usize, args: &[V; 12]) -> Result<V, String> {
                 let c = mine(0)?;
                 let mut c = c.lock().unwrap_or_else(|e| e.into_inner());
                 match &mut *c {
-                    Context::Soft(s) => s.show(num(1) as i32, data(args[2]))?,
+                    Context::Soft(s) => s.show(num(1) as i32, data(args[2]), num(3).max(0.0) as usize)?,
                     Context::Card(s) => s.show(num(1) as i32, data(args[2]))?,
                 }
                 none
