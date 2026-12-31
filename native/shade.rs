@@ -221,6 +221,7 @@ pub struct Tex {
     /// 0, or how a depth is compared: 1 never, 2 <, 3 =, 4 <=, 5 >, 6 !=, 7 >=, 8 always
     pub cmp: i32,
     pub aniso: f32, pub lod: [f32; 2], pub off: [i32; 16], pub samples: i32,
+    /** how many texels further everything is looked at */ pub shift: [i32; 3],
 }
 /// Memory that a shader reads and writes by itself: words, and how many of them.
 #[repr(C)]
@@ -289,11 +290,17 @@ fn over(f: F, x: F, y: F, n: F) -> (F, F, F) {
     }
     (of(f), of(x), of(y))
 }
+/// A place some texels further, in a picture of a size.
+#[cold]
+fn moved(p: [F; 3], by: [i32; 3], n: [F; 3], solid: bool) -> [F; 3] { core::array::from_fn(|i| if i < 2 || solid { add(p[i], div(k(by[i] as f32), itof(n[i]))) } else { p[i] }) }
+/// A picture that is looked at some texels further.
+pub fn further(t: &Tex, by: [i32; 3]) -> Tex { Tex { shift: by, ..*t } }
 /// What `get` gives for the texels around a point of level `l`, mixed. `z`: the layer or the face, or for a solid the third coordinate.
 #[inline(always)]
 unsafe fn flat<const D: i32, const N: usize>(t: &Tex, p: [F; 3], l: F, linear: bool, get: &impl Fn(F) -> [F; N]) -> [F; N] {
     unsafe {
         let one = ki(1); let (w, h, off) = (imax(ushr(ki(t.w), l), one), imax(ushr(ki(t.h), l), one), gather(t.off.as_ptr() as *const u8, l)); let area = imul(w, h);
+        let p = if t.shift == [0; 3] { p } else { moved(p, t.shift, [w, h, if D == SOLID { imax(ushr(ki(t.d), l), one) } else { one }], D == SOLID) };
         if D == CUBE {
             let at = |f: F, x: F, y: F| get(iadd(off, iadd(imul(f, area), iadd(imul(y, w), x)))); let size = itof(w); let (x, y) = (mul(p[0], size), mul(p[1], size));
             if !linear { let last = isub(w, one); return at(p[2], imin(imax(ftoi(x), zero()), last), imin(imax(ftoi(y), zero()), last)); }
@@ -479,7 +486,10 @@ pub fn together<T: core::future::Future<Output = ()>>(mut all: Vec<core::pin::Pi
 #[inline(never)]
 pub unsafe fn texq(t: &Tex, p: &[F; 3], c: usize) -> C4 {
     unsafe {
-        let p = place(t, *p); let (x0, x1, _) = around(t.wrap[0], p[0], ki(t.w)); let (y0, y1, _) = around(t.wrap[1], p[1], ki(t.h)); let get = |x: F, y: F| texf(t, x, y, p[2], zero())[c];
+        let p = place(t, *p); let p = if t.shift == [0; 3] { p } else { moved(p, t.shift, [ki(t.w), ki(t.h), ki(1)], false) };
+        // at the edge both sides become the last texel
+        let two = |how: i32, u: F, n: F| if how != 1 { let (a, b, _) = around(how, u, n); (a, b) } else { let a = ftoi(floor(sub(mul(u, itof(n)), k(0.5)))); let of = |a: F| imin(imax(a, zero()), isub(n, ki(1))); (of(a), of(iadd(a, ki(1)))) };
+        let (x0, x1) = two(t.wrap[0], p[0], ki(t.w)); let (y0, y1) = two(t.wrap[1], p[1], ki(t.h)); let get = |x: F, y: F| texf(t, x, y, p[2], zero())[c];
         [get(x0, y1), get(x1, y1), get(x1, y0), get(x0, y0)]
     }
 }

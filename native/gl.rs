@@ -656,6 +656,7 @@ impl Image {
             lod: [-1000.0, 1000.0],
             off: self.off,
             samples: self.samples as i32,
+            shift: [0; 3],
         }
     }
     /// Every level from the one before it.
@@ -1169,7 +1170,23 @@ impl Soft {
                         return Err("a picture is seen as one of another kind".into());
                     }
                     let mem = Mem { p: i.mem.p, layout: Layout::new::<()>() };
-                    self.images.insert(id, Arc::new(Image { mem, dim: i.dim, w: i.w, h: i.h, d: i.d, levels: i.levels, samples: i.samples, kind, has, off: i.off, marks: None, _of: Some(i) }));
+                    self.images.insert(
+                        id,
+                        Arc::new(Image {
+                            mem,
+                            dim: i.dim,
+                            w: i.w,
+                            h: i.h,
+                            d: i.d,
+                            levels: i.levels,
+                            samples: i.samples,
+                            kind,
+                            has,
+                            off: i.off,
+                            marks: None,
+                            _of: Some(i),
+                        }),
+                    );
                 }
                 _ => return Err(format!("command {op}")),
             }
@@ -1268,7 +1285,8 @@ impl Soft {
         self.images.get(&id).cloned().ok_or_else(|| "a picture without a size".to_string())
     }
     fn used(&self, i: &Arc<Image>) -> bool {
-        self.pass.uses.contains(&(i.mem.p as usize)) || (!self.pass.ops.is_empty() && self.draw.colors.iter().flatten().chain(&self.draw.depth).any(|s| s.image.mem.p == i.mem.p))
+        self.pass.uses.contains(&(i.mem.p as usize))
+            || (!self.pass.ops.is_empty() && self.draw.colors.iter().flatten().chain(&self.draw.depth).any(|s| s.image.mem.p == i.mem.p))
     }
     fn target(&self, a: &mut Args) -> Result<Target, String> {
         let n = a.u();
@@ -1811,7 +1829,17 @@ impl Draw {
         for p in prims {
             match self.mode {
                 4 => corners.extend([3 * p, 3 * p + 1, 3 * p + 2].map(|i| self.vertex(i))),
-                5 => corners.extend(if p % 2 == 0 { [p, p + 1, p + 2] } else { [p + 1, p, p + 2] }.map(|i| self.vertex(i))),
+                // the corner that gives what is not mixed has to stay where it is
+                5 => corners.extend(
+                    if p % 2 == 0 {
+                        [p, p + 1, p + 2]
+                    } else if self.has(16) {
+                        [p, p + 2, p + 1]
+                    } else {
+                        [p + 1, p, p + 2]
+                    }
+                    .map(|i| self.vertex(i)),
+                ),
                 6 => corners.extend([p + 1, p + 2, 0].map(|i| self.vertex(i))),
                 1 => corners.extend([2 * p, 2 * p + 1].map(|i| self.vertex(i))),
                 2 => corners.extend([p, (p + 1) % self.count].map(|i| self.vertex(i))),

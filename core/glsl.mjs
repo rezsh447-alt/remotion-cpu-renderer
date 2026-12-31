@@ -894,7 +894,7 @@ export class Writer {
       case 'un': {
         const e = this.ex(n.a);
         if (n.op === '+') return e;
-        if (n.op === '!') return this.each(BOOL, (x) => (known(x) ? C(!x.c) : this.let(`not(${x})`)), e);
+        if (n.op === '!') return this.each(e.t, (x) => (known(x) ? C(!x.c) : this.let(`not(${x})`)), e);
         if (n.op === '~') return this.each(e.t, (x) => (known(x) ? C(~x.c) : this.let(`not(${put(x, 'i')})`)), e);
         return this.each(e.t, (x) => (known(x) ? C(-x.c) : this.let(e.t.b === 'f' ? `neg(${x})` : `ineg(${put(x, 'i')})`)), e);
       }
@@ -1387,7 +1387,8 @@ const compare = (op) => function ([a, b]) {
 const bitcast = (to) => ([a]) => ({t: vec(to, a.t.n), v: a.v.map((x) => put(x, a.t.b))});
 /** Looks into a picture. `how`: '' by the neighbours, l by a level, g by steps; `proj`: divided by the last number; `off`: some texels beside. */
 const look = (how, proj, off) => function (a, n) {
-  const [s, p] = a, {t} = s, tx = s.text ?? `tx(e,${s.plus ? `(${s.sampler}+(${s.plus}))` : s.sampler})`, r = `t${this.id++}`;
+  const [s, p] = a, {t} = s, r = `t${this.id++}`;
+  let tx = s.text ?? `tx(e,${s.plus ? `(${s.sampler}+(${s.plus}))` : s.sampler})`;
   if (t?.b !== 's') this.fail(`${n.name}() without a picture`, n);
   let v = p.v.map((x) => put(x, 'f')), ref = null;
   if (proj) {
@@ -1398,8 +1399,9 @@ const look = (how, proj, off) => function (a, n) {
   v = v.slice(0, t.at);
   const more = a.slice(2);
   if (off) {
-    const o = more.splice(how === '' ? 0 : how === 'g' ? 2 : 1, 1)[0], z = this.let(`texs(${tx},zero())`);
-    v = v.map((x, i) => (o.v[i] === undefined ? x : this.let(`add(${x},div(itof(${put(o.v[i], 'i')}),itof(${z}[${i}])))`)));
+    const o = more.splice(how === '' ? 0 : how === 'g' ? 2 : 1, 1)[0];
+    if (!o.v.every(known)) this.fail(`${n.name}() by numbers that are not constant`, n);
+    tx = `&further(${tx},[${[0, 1, 2].map((i) => o.v[i]?.c ?? 0).join(',')}])`;
   }
   const three = (l) => `[${[0, 1, 2].map((i) => l[i] ?? 'zero()').join(',')}]`, at = `&${three(v)}`;
   if (t.cmp) {

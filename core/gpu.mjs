@@ -342,7 +342,9 @@ class GPUCommandEncoder extends Thing {
     if (n) this.list.push(() => this.device_.tape.emit(MOVE, a.id, b.id, from, to, n));
   }
   clearBuffer(b, at = 0, size = b.size - at) { this.list.push(() => this.device_.tape.emit(SUB, b.id, at, this.device_.tape.blob(new Uint8Array(size)))); }
-  copyBufferToTexture(from, to, size) {
+  // whoever asks may use the objects for something else before the commands are handed in
+  copyBufferToTexture(from_, to_, size) {
+    const from = {...from_}, to = {...to_};
     const [w, h, d] = size3(size), [x, y, z] = place3(to.origin), {tape} = this.device_, {f, id} = to.texture, {offset = 0, buffer} = from;
     this.list.push(() => {
       if (f.number) return tape.unpack(to, [x, y, z], [w, h, d], tape.peek(buffer.id, offset, new Uint8Array(buffer.size - offset)), from);
@@ -351,12 +353,14 @@ class GPUCommandEncoder extends Thing {
       return w && h && d && tape.emit(LOAD, id, to.mipLevel ?? 0, x, y, z, w, h, d, f.format, f.kind, buffer.id, offset, row, from.rowsPerImage ?? h);
     });
   }
-  copyTextureToBuffer(from, to, size) {
+  copyTextureToBuffer(from_, to_, size) {
+    const from = {...from_}, to = {...to_};
     const [w, h, d] = size3(size), [x, y, z] = place3(from.origin), {tape} = this.device_, {f, id} = from.texture;
     if (!f.format || f.number || from.aspect === 'stencil-only') this.miss(`a texture of the format '${from.texture.format}' that is read`);
     else this.list.push(() => tape.emit(SAVE, id, from.mipLevel ?? 0, x, y, z, w, h, d, f.format, f.kind, to.buffer.id, to.offset ?? 0, to.bytesPerRow ?? w * f.bytes, to.rowsPerImage ?? h));
   }
-  copyTextureToTexture(from, to, size) {
+  copyTextureToTexture(from_, to_, size) {
+    const from = {...from_}, to = {...to_};
     const [w, h, d] = size3(size), a = place3(from.origin), b = place3(to.origin), [m, n] = [from.mipLevel ?? 0, to.mipLevel ?? 0], room = (t, l, o) => [Math.max(1, t.width >> l) - o[0], Math.max(1, t.height >> l) - o[1]], [p, q] = [room(from.texture, m, a), room(to.texture, n, b)];
     this.list.push(() => this.device_.tape.emit(SWAP, from.texture.id, m, ...a, to.texture.id, n, ...b, Math.min(w, p[0], q[0]), Math.min(h, p[1], q[1]), d));
   }

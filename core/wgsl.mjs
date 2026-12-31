@@ -852,11 +852,11 @@ function asked(w, a, sampled = true) {
 }
 const float = (w, e) => w.turn(e.v[0], e.t.b, 'f');
 /** The place in the picture, for the functions of shade.rs. */
-function spot(w, {t, tx}, uv, layer, off) {
-  let v = uv.v.map((x) => put(x, 'f'));
+function spot(w, q, uv, layer, off) {
+  const {t} = q, v = uv.v.map((x) => put(x, 'f'));
   if (off) {
-    const z = w.let(`texs(${tx},zero())`);
-    v = v.map((x, i) => w.let(`add(${x},div(itof(${put(off.v[i], 'i')}),itof(${z}[${i}])))`));
+    if (!off.v.every(known)) w.fail('an offset that is not constant');
+    q.tx = `&further(${q.tx},[${[0, 1, 2].map((i) => off.v[i]?.c ?? 0).join(',')}])`;
   }
   if (t.dim === '1D') v.push('k(0.5f32)');
   if (layer) v.push(put(float(w, layer), 'f'));
@@ -864,15 +864,15 @@ function spot(w, {t, tx}, uv, layer, off) {
 }
 const result = (t, r) => (t.depth ? {t: FLOAT, v: [`${r}[0]`]} : {t: vec(t.k, 4), v: [0, 1, 2, 3].map((i) => `${r}[${i}]`)});
 const sample = (how) => function (a) {
-  const q = asked(this, a), {t, tx, more} = q, uv = more.shift(), layer = t.list ? more.shift() : null;
-  const first = how ? more.shift() : null, second = how === 'grad' ? more.shift() : null, at = spot(this, q, uv, layer, more[0]), three = (e) => `&[${[0, 1, 2].map((i) => (e.v[i] === undefined ? 'zero()' : put(e.v[i], 'f'))).join(',')}]`;
+  const q = asked(this, a), {t, more} = q, uv = more.shift(), layer = t.list ? more.shift() : null;
+  const first = how ? more.shift() : null, second = how === 'grad' ? more.shift() : null, at = spot(this, q, uv, layer, more[0]), {tx} = q, three = (e) => `&[${[0, 1, 2].map((i) => (e.v[i] === undefined ? 'zero()' : put(e.v[i], 'f'))).join(',')}]`;
   if (how === 'cmp') return {t: FLOAT, v: [this.let(`texc(${tx},${at},${put(first.v[0], 'f')},zero())`)]};
   if (how === 'grad') return result(t, this.let(`texg(${tx},${at},${three(first)},${three(second)},zero())`));
   if (how === 'level' || this.kind !== 'fragment') return result(t, this.let(`texl(${tx},${at},${how === 'level' ? put(float(this, first), 'f') : 'zero()'})`));
   return result(t, this.let(`tex(${tx},${at},${how === 'bias' ? put(first.v[0], 'f') : 'zero()'})`));
 };
 const gather = (cmp) => function (a) {
-  const depth = this.place(a[0]).res && true, c = depth ? 0 : this.ex(a[0]).v[0].c, q = asked(this, depth ? a : a.slice(1)), {t, tx, more} = q, uv = more.shift(), layer = t.list ? more.shift() : null, ref = cmp ? more.shift() : null, at = spot(this, q, uv, layer, more[0]);
+  const depth = this.place(a[0]).res && true, c = depth ? 0 : this.ex(a[0]).v[0].c, q = asked(this, depth ? a : a.slice(1)), {t, more} = q, uv = more.shift(), layer = t.list ? more.shift() : null, ref = cmp ? more.shift() : null, at = spot(this, q, uv, layer, more[0]), {tx} = q;
   const r = this.let(cmp ? `texp(${tx},${at},${put(ref.v[0], 'f')})` : `texq(${tx},${at},${c})`);
   return {t: vec(t.k, 4), v: [0, 1, 2, 3].map((i) => `${r}[${i}]`)};
 };

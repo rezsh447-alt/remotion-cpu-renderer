@@ -568,7 +568,7 @@ const beside = (e, by, list) => {
 const is = (n, e) => (n.node ? n.node[OWN] === e[OWN] : n.at !== undefined && keyOf(n) === e.key);
 /** What an element of a page has besides, and what cannot be done here. Anything else a film may keep in it. */
 const GUARD = {
-  get: (e, k) => (k in e ? Reflect.get(e, k, e) : typeof k === 'symbol' || /^[_$]|^is(?!EqualNode|SameNode|ContentEditable|DefaultNamespace)[A-Z]|^(then|toJSON|depth|canvas|displayWidth|displayHeight)$/.test(k) ? undefined : /^on[a-z]+$/.test(k) ? e.on[k] ?? null : lacks(`<${e.localName}>.${k}`)),
+  get: (e, k) => (k in e ? Reflect.get(e, k, e) : typeof k === 'symbol' || /^[_$]|^is(?!EqualNode|SameNode|ContentEditable|DefaultNamespace)[A-Z]|^(then|toJSON|depth|canvas|image|displayWidth|displayHeight)$/.test(k) ? undefined : /^on[a-z]+$/.test(k) ? e.on[k] ?? null : lacks(`<${e.localName}>.${k}`)),
   set(e, k, v) {
     if (k in e) {
       if (Reflect.set(e, k, v, e)) return true;
